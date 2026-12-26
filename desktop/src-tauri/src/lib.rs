@@ -87,9 +87,7 @@ pub mod desktop {
 
     fn shutdown_all_and_exit(app: &AppHandle, state: Arc<AppState>) {
         live::stop_live_session(&state);
-        tauri::async_runtime::block_on(async move {
-            agy::shutdown_daemon(&state).await;
-        });
+        agy::shutdown_daemon_now(&state);
         app.exit(0);
     }
 
@@ -398,6 +396,11 @@ pub mod desktop {
     }
 
     pub fn run() {
+        std::panic::set_hook(Box::new(|info| {
+            let log_path = crate::state::data_dir().join("crash.log");
+            let _ = std::fs::write(&log_path, format!("koko panic: {info}\n"));
+        }));
+
         let token = load_or_create_token();
         let state = AppState::new(token);
 
@@ -538,8 +541,24 @@ pub mod desktop {
                     let _ = bridge::start_bridge(bs, BRIDGE_PORT).await;
                 });
 
-                // Pre-warm persistent Antigravity CLI daemon in the background so first turn is instant
-                agy::prewarm_daemon(bridge_state.clone());
+                // Pre-warm persistent Antigravity CLI daemon on Tauri's Tokio runtime (NEVER bare tokio::spawn in setup!)
+                let prewarm_state = bridge_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    agy::prewarm_daemon(prewarm_state).await;
+                });
+
+                // Safety watchdog: if WebView2 delays overlay_ready, reveal transparent click-through overlay anyway
+                let reveal_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+                    if let Some(w) = reveal_handle.get_webview_window("overlay") {
+                        if !w.is_visible().unwrap_or(true) {
+                            let _ = w.set_background_color(Some(Color(0, 0, 0, 0)));
+                            let _ = w.set_ignore_cursor_events(true);
+                            let _ = w.show();
+                        }
+                    }
+                });
 
                 #[cfg(windows)]
                 spawn_cursor_and_hit_loop(handle, bridge_state.clone());

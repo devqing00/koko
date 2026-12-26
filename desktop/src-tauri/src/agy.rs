@@ -235,6 +235,7 @@ pub struct ConnectMcpResult {
     pub ok: bool,
     pub config_path: String,
     pub mcp_script: String,
+    pub message: String,
 }
 
 /// 1-click auto-setup: registers bundled `koko-mcp.mjs` into `~/.gemini/config/mcp_config.json`.
@@ -250,9 +251,11 @@ pub fn connect_koko_mcp() -> Result<ConnectMcpResult, String> {
     let bridge_url = format!("http://127.0.0.1:{BRIDGE_PORT}");
     let merged = merge_mcp_config_json(existing.as_deref(), &script, &bridge_url)?;
     fs::write(&cfg_path, merged).map_err(|e| format!("Could not write {}: {e}", cfg_path.display()))?;
+    let cfg_str = cfg_path.to_string_lossy().to_string();
     Ok(ConnectMcpResult {
         ok: true,
-        config_path: cfg_path.to_string_lossy().to_string(),
+        message: format!("Saved `koko` MCP server into {cfg_str}"),
+        config_path: cfg_str,
         mcp_script: script,
     })
 }
@@ -390,31 +393,43 @@ pub fn parse_agy_output_to_deck(stdout: &str, fallback_topic: &str) -> Value {
 }
 
 /// Silently pre-warms the persistent `agy` stream-json daemon in the background so Turn 1 is instant!
-pub fn prewarm_daemon(state: Arc<AppState>) {
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
-        let (backend, agy_model, allow_actions) = match state.settings.lock() {
-            Ok(s) => (s.ai_backend.clone(), s.agy_model.trim().to_string(), s.allow_agent_actions),
-            Err(_) => return,
-        };
-        if backend == "gemini" {
-            return;
+/// MUST be spawned via `tauri::async_runtime::spawn(agy::prewarm_daemon(...))`.
+pub async fn prewarm_daemon(state: Arc<AppState>) {
+    tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+    let (backend, agy_model, allow_actions) = match state.settings.lock() {
+        Ok(s) => (s.ai_backend.clone(), s.agy_model.trim().to_string(), s.allow_agent_actions),
+        Err(_) => return,
+    };
+    if backend == "gemini" {
+        return;
+    }
+    let bin = match tokio::task::spawn_blocking(find_agy_binary).await {
+        Ok(Some(b)) => b,
+        _ => return,
+    };
+    let mut guard = state.agy_daemon.lock().await;
+    if guard.is_none() {
+        if let Ok(d) = AgyDaemon::spawn(&bin, &agy_model, allow_actions).await {
+            *guard = Some(d);
         }
-        let Some(bin) = find_agy_binary() else { return };
-        let mut guard = state.agy_daemon.lock().await;
-        if guard.is_none() {
-            if let Ok(d) = AgyDaemon::spawn(&bin, &agy_model, allow_actions).await {
-                *guard = Some(d);
-            }
-        }
-    });
+    }
 }
 
 pub async fn shutdown_daemon(state: &AppState) {
     let mut guard = state.agy_daemon.lock().await;
     if let Some(mut d) = guard.take() {
         drop(d.stdin);
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(800), d.child.wait()).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), d.child.wait()).await;
+    }
+}
+
+/// Immediate non-blocking cleanup for synchronous exit callbacks (tray / shortcut / quit_app).
+pub fn shutdown_daemon_now(state: &AppState) {
+    if let Ok(mut guard) = state.agy_daemon.try_lock() {
+        if let Some(mut d) = guard.take() {
+            drop(d.stdin);
+            let _ = d.child.start_kill();
+        }
     }
 }
 
