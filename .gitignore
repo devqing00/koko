@@ -1,0 +1,16 @@
+# Separate repo (pushed to devqing00/koko-landing)
+landing/
+
+# Build outputs & dependencies
+node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+mcp/dist/
+dist-windows/
+
+# Local OS / editor / runtime artifacts
+.DS_Store
+*.log
+*.token
+.env
+.env.*
