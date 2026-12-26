@@ -306,9 +306,8 @@ export class FreeVoiceEngine {
             const rms = Math.sqrt(sq / buf.length);
             onLevel(Math.min(1, rms * 6.5));
           }
-          this.micRaf = requestAnimationFrame(sample);
         };
-        this.micRaf = requestAnimationFrame(sample);
+        this.micRaf = window.setInterval(sample, 50);
       })
       .catch(() => {
         // Mic visualizer is optional; SpeechRecognition still works without it
@@ -486,7 +485,7 @@ export class FreeVoiceEngine {
       this.pulseTimer = null;
     }
     if (this.micRaf !== null) {
-      cancelAnimationFrame(this.micRaf);
+      window.clearInterval(this.micRaf);
       this.micRaf = null;
     }
     try {

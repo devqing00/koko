@@ -5,6 +5,7 @@ interface KokoEyesProps {
   mood: EyeMood;
   gazeRef?: MutableRefObject<{ x: number; y: number } | null>;
   gazeTarget?: { x: number; y: number } | null;
+  audioLevelRef?: MutableRefObject<number>;
   audioLevel?: number;
   bounceSignal?: number;
   size?: number;
@@ -21,15 +22,16 @@ const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 
 /**
  * Zero-lag Living Optical Eyes (`◉ ◉`) with:
- *  - Ref-driven global gaze tracking (ZERO React re-renders on cursor movement!)
+ *  - Ref-driven global gaze & audio level (ZERO React re-renders on cursor or voice!)
  *  - Cached bounding rect (re-read at most every 160ms instead of every 16ms frame!)
- *  - Smart idle redraw skip: stops pushing WebView2 DWM frames when eyes are settled
+ *  - True 0% idle sleep: drops from 60fps RAF to 140ms wakeup when eyes are settled
  *  - Volume-preserving jelly squash-and-stretch spring physics (scaleX = 1 / sqrt(scaleY))
  */
 export function KokoEyes({
   mood,
   gazeRef,
   gazeTarget = null,
+  audioLevelRef,
   audioLevel = 0,
   bounceSignal = 0,
   size = 44,
@@ -41,6 +43,7 @@ export function KokoEyes({
     mood,
     gazeRef,
     gazeTarget,
+    audioLevelRef,
     audioLevel,
     gx: 0,
     gy: 0,
@@ -64,6 +67,7 @@ export function KokoEyes({
   stateRef.current.mood = mood;
   stateRef.current.gazeRef = gazeRef;
   stateRef.current.gazeTarget = gazeTarget;
+  stateRef.current.audioLevelRef = audioLevelRef;
   stateRef.current.audioLevel = audioLevel;
 
   // Trigger a tactile spring bounce whenever bounceSignal increments or mood changes
@@ -87,16 +91,32 @@ export function KokoEyes({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     let raf = 0;
+    let sleepTimer: number | null = null;
+    let disposed = false;
     let last = performance.now();
     let cachedCx = 0;
     let cachedCy = 0;
     let lastRectRead = 0;
 
+    const scheduleNext = (settled: boolean) => {
+      if (disposed) return;
+      if (settled) {
+        sleepTimer = window.setTimeout(() => {
+          sleepTimer = null;
+          if (!disposed) raf = requestAnimationFrame(draw);
+        }, 140);
+      } else {
+        raf = requestAnimationFrame(draw);
+      }
+    };
+
     const draw = (now: number) => {
+      if (disposed) return;
       const dt = Math.min(64, now - last);
       last = now;
       const sec = dt / 1000;
       const st = stateRef.current;
+      const liveAudio = st.audioLevelRef ? st.audioLevelRef.current : st.audioLevel;
 
       const activeGaze = st.gazeRef?.current ?? st.gazeTarget;
       const gazeChanged =
@@ -115,14 +135,12 @@ export function KokoEyes({
         st.mood === 'mcp' ||
         st.mood === 'listening';
 
-      // Trigger periodic playful bounce when timer fires
       if (!reduced.matches && now > st.nextBounce) {
         st.nextBounce = now + (st.mood === 'thinking' ? 950 : 3800 + Math.random() * 2800);
         st.squashVel += st.mood === 'thinking' ? 3.8 : 4.2;
         st.dirty = true;
       }
 
-      // Compute target gaze (-1..1) using cached rect (refreshed at most every 160ms!)
       let tx = 0;
       let ty = 0;
       if (activeGaze) {
@@ -149,11 +167,10 @@ export function KokoEyes({
       const silentGoal = st.mood === 'silent' ? 1 : 0;
       const mcpGoal = st.mood === 'mcp' ? 1 : 0;
 
-      // Smart idle skip: if eyes & spring are completely settled, skip Canvas repaint to keep Windows DWM at 0% GPU!
       const isSettled =
         !st.dirty &&
         !isAnimatedMood &&
-        st.audioLevel < 0.01 &&
+        liveAudio < 0.01 &&
         Math.abs(tx - st.gx) < 0.004 &&
         Math.abs(ty - st.gy) < 0.004 &&
         Math.abs(st.squashPos) < 0.003 &&
@@ -162,7 +179,7 @@ export function KokoEyes({
         Math.abs(mcpGoal - st.mcpAmt) < 0.005;
 
       if (isSettled) {
-        raf = requestAnimationFrame(draw);
+        scheduleNext(true);
         return;
       }
 
@@ -191,7 +208,7 @@ export function KokoEyes({
       const cx = size * 0.5;
       const cy = size * 0.5;
       const baseR = size * 0.45;
-      const sq = clamp(st.squashPos - st.audioLevel * 0.15, -0.28, 0.36);
+      const sq = clamp(st.squashPos - liveAudio * 0.15, -0.28, 0.36);
       const bodySy = clamp(1 - sq * 0.48, 0.78, 1.2);
       const bodySx = 1 / Math.sqrt(bodySy);
 
@@ -216,7 +233,7 @@ export function KokoEyes({
 
       // 2. Twin bouncy optical aperture eyes
       const rr = baseR * 0.42;
-      const sep = rr * 0.94 * (1 - sq * 0.12 + st.audioLevel * 0.08);
+      const sep = rr * 0.94 * (1 - sq * 0.12 + liveAudio * 0.08);
       const strokeW = Math.max(1.8, rr * 0.32);
       const eyeSy = clamp((1 - sq * 0.72) * (1 - st.silentAmt * 0.48), 0.36, 1.25);
       const eyeSx = 1 / Math.sqrt(Math.max(0.45, 1 - sq * 0.72));
@@ -254,7 +271,7 @@ export function KokoEyes({
         // Living parallax pupil + glint
         const px = st.gx * innerR * 0.42;
         const py = st.gy * innerR * 0.36;
-        const pR = Math.max(1.4, innerR * lerp(0.44, 0.56, st.audioLevel + st.mcpAmt * 0.35));
+        const pR = Math.max(1.4, innerR * lerp(0.44, 0.56, liveAudio + st.mcpAmt * 0.35));
         ctx.fillStyle = INK;
         ctx.beginPath();
         ctx.arc(px, py, pR, 0, Math.PI * 2);
@@ -270,11 +287,15 @@ export function KokoEyes({
       }
 
       ctx.restore();
-      raf = requestAnimationFrame(draw);
+      scheduleNext(false);
     };
 
     raf = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(raf);
+      if (sleepTimer !== null) window.clearTimeout(sleepTimer);
+    };
   }, [size]);
 
   return (

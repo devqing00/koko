@@ -60,9 +60,6 @@ pub fn compute_dominant_luma(img: &DynamicImage) -> f32 {
 /// - Downscales proportionally to `max_edge` (default 896 crop / 1280 full)
 /// - Encodes clean JPEG (default q=74..78) to stay compact for Gemini vision & MCP
 pub fn encode_image_compact(img: DynamicImage, max_edge: u32, quality: u8) -> Result<EncodedCapture, String> {
-    let dhash = dhash_hex(compute_dhash(&img));
-    let dominant_luma = compute_dominant_luma(&img);
-
     let (w, h) = img.dimensions();
     let cap = max_edge.clamp(256, 1920);
     let resized = if w > cap || h > cap {
@@ -70,6 +67,9 @@ pub fn encode_image_compact(img: DynamicImage, max_edge: u32, quality: u8) -> Re
     } else {
         img
     };
+
+    let dhash = dhash_hex(compute_dhash(&resized));
+    let dominant_luma = compute_dominant_luma(&resized);
 
     let (rw, rh) = resized.dimensions();
     let rgb = resized.to_rgb8();

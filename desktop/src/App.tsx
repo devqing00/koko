@@ -120,9 +120,12 @@ export function App() {
   const [livePhase, setLivePhase] = useState<'idle' | 'connecting' | 'listening' | 'speaking' | 'acting'>('idle');
   const [liveTranscript, setLiveTranscript] = useState('');
   const [muted, setMuted] = useState(false);
-  const [audioLevel, setAudioLevel] = useState(0);
 
-  // ZERO-LAG ref-based gaze tracking (0 React re-renders on cursor movement!)
+  // ZERO-LAG ref-based gaze & audio level (0 React re-renders on cursor movement or live voice RMS!)
+  const audioLevelRef = useRef(0);
+  const setAudioLevel = useCallback((lvl: number) => {
+    audioLevelRef.current = lvl;
+  }, []);
   const gazeRef = useRef<{ x: number; y: number } | null>(null);
   const focusHoldUntilRef = useRef(0);
   const [bounceSignal, setBounceSignal] = useState(0);
@@ -884,7 +887,7 @@ export function App() {
         dailyCapUsd={settings.daily_budget_usd}
         mcpActive={mcpActive}
         gazeRef={gazeRef}
-        audioLevel={audioLevel}
+        audioLevelRef={audioLevelRef}
         bounceSignal={bounceSignal}
         busy={busy}
         hasDeck={Boolean(deck) || annotations.length > 0}

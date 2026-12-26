@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type MutableRefObject, type PointerEventHandler, type RefObject } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type MutableRefObject, type PointerEventHandler, type RefObject } from 'react';
 import { KokoEyes } from './KokoEyes';
 import type { EyeMood, TokenLedger } from '../lib/schema';
 import type { DockedEdge, DockMode } from '../hooks/useKokoMotion';
@@ -18,7 +18,7 @@ interface FloatingCapsuleProps {
   dailyCapUsd: number;
   mcpActive: boolean;
   gazeRef: MutableRefObject<{ x: number; y: number } | null>;
-  audioLevel: number;
+  audioLevelRef: MutableRefObject<number>;
   bounceSignal: number;
   busy: boolean;
   hasDeck: boolean;
@@ -39,12 +39,14 @@ interface FloatingCapsuleProps {
   onClearDeck: () => void;
 }
 
+const WAVE_WEIGHTS = [0.45, 0.9, 1.0, 0.72, 0.42];
+
 /**
  * Zero-lag morphing multi-mode floating Koko dock:
  *  - `orb`  (50x50px circle, default on Windows): drag to left/right edge to magnetically tuck into bezel,
  *           tap to expand, right-click Live, double-click Lasso.
  *  - `bar`  (42px slim icon-only pill): crisp input + compact icon buttons with hover tooltips.
- *  - `live` (42px obsidian Live Voice pill): real-time RMS waveform, phase/transcript, Mute / Look / Stop icons.
+ *  - `live` (42px obsidian Live Voice pill): real-time RMS waveform via direct DOM refs (0 React re-renders!).
  */
 export function FloatingCapsule({
   uiMode,
@@ -61,7 +63,7 @@ export function FloatingCapsule({
   dailyCapUsd,
   mcpActive,
   gazeRef,
-  audioLevel,
+  audioLevelRef,
   bounceSignal,
   busy,
   hasDeck,
@@ -77,6 +79,24 @@ export function FloatingCapsule({
   onClearDeck,
 }: FloatingCapsuleProps) {
   const [draft, setDraft] = useState('');
+  const waveRef = useRef<HTMLDivElement | null>(null);
+
+  // Direct DOM waveform animation at 20Hz ONLY while Live Voice pill is mounted (ZERO React re-renders!)
+  useEffect(() => {
+    if (uiMode !== 'live') return;
+    const id = window.setInterval(() => {
+      const container = waveRef.current;
+      if (!container) return;
+      const lvl = audioLevelRef.current;
+      const bars = container.children;
+      for (let i = 0; i < bars.length; i++) {
+        const w = WAVE_WEIGHTS[i] ?? 0.6;
+        const scale = Math.max(0.24, Math.min(1, 0.25 + lvl * w * 1.15));
+        (bars[i] as HTMLElement).style.transform = `scaleY(${scale.toFixed(2)})`;
+      }
+    }, 50);
+    return () => window.clearInterval(id);
+  }, [uiMode, audioLevelRef]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -124,7 +144,7 @@ export function FloatingCapsule({
           <KokoEyes
             mood={mood}
             gazeRef={gazeRef}
-            audioLevel={audioLevel}
+            audioLevelRef={audioLevelRef}
             bounceSignal={bounceSignal}
             size={48}
           />
@@ -145,7 +165,7 @@ export function FloatingCapsule({
             <KokoEyes
               mood={mood}
               gazeRef={gazeRef}
-              audioLevel={audioLevel}
+              audioLevelRef={audioLevelRef}
               bounceSignal={bounceSignal}
               size={32}
             />
@@ -257,21 +277,16 @@ export function FloatingCapsule({
             <KokoEyes
               mood={mood}
               gazeRef={gazeRef}
-              audioLevel={audioLevel}
+              audioLevelRef={audioLevelRef}
               bounceSignal={bounceSignal}
               size={32}
             />
           </button>
 
           <div className="live-mid">
-            <div className="live-wave" aria-hidden="true">
-              {[0.45, 0.9, 1.0, 0.72, 0.42].map((w, i) => (
-                <i
-                  key={i}
-                  style={{
-                    transform: `scaleY(${Math.max(0.24, Math.min(1, 0.25 + audioLevel * w * 1.15))})`,
-                  }}
-                />
+            <div className="live-wave" ref={waveRef} aria-hidden="true">
+              {WAVE_WEIGHTS.map((_, i) => (
+                <i key={i} style={{ transform: 'scaleY(0.25)' }} />
               ))}
             </div>
             <span className="live-label">{liveTranscript || phaseText}</span>

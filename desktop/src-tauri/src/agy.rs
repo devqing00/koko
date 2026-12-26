@@ -371,46 +371,52 @@ pub fn connect_koko_mcp() -> Result<ConnectMcpResult, String> {
     })
 }
 
-pub fn find_agy_binary() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    #[cfg(windows)]
-    {
-        if let Some(local) = dirs::data_local_dir() {
-            candidates.push(local.join("agy").join("bin").join("agy.exe"));
-            candidates.push(local.join("Programs").join("agy").join("agy.exe"));
-        }
-        candidates.push(PathBuf::from("agy.exe"));
-        candidates.push(PathBuf::from("agy"));
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(home) = dirs::home_dir() {
-            candidates.push(home.join(".local").join("bin").join("agy"));
-        }
-        candidates.push(PathBuf::from("agy"));
-    }
+static AGY_BIN_CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
-    for cand in candidates {
-        if cand.is_absolute() {
-            if cand.exists() {
-                return Some(cand);
+pub fn find_agy_binary() -> Option<PathBuf> {
+    AGY_BIN_CACHE
+        .get_or_init(|| {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            #[cfg(windows)]
+            {
+                if let Some(local) = dirs::data_local_dir() {
+                    candidates.push(local.join("agy").join("bin").join("agy.exe"));
+                    candidates.push(local.join("Programs").join("agy").join("agy.exe"));
+                }
+                candidates.push(PathBuf::from("agy.exe"));
+                candidates.push(PathBuf::from("agy"));
             }
-            continue;
-        }
-        let mut cmd = std::process::Command::new(&cand);
-        cmd.arg("--version");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                return Some(cand);
+            #[cfg(not(windows))]
+            {
+                if let Some(home) = dirs::home_dir() {
+                    candidates.push(home.join(".local").join("bin").join("agy"));
+                }
+                candidates.push(PathBuf::from("agy"));
             }
-        }
-    }
-    None
+
+            for cand in candidates {
+                if cand.is_absolute() {
+                    if cand.exists() {
+                        return Some(cand);
+                    }
+                    continue;
+                }
+                let mut cmd = std::process::Command::new(&cand);
+                cmd.arg("--version");
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                if let Ok(out) = cmd.output() {
+                    if out.status.success() {
+                        return Some(cand);
+                    }
+                }
+            }
+            None
+        })
+        .clone()
 }
 
 pub fn detect_agy() -> AgyStatus {
@@ -584,17 +590,23 @@ pub async fn ask_antigravity(
     };
     let sig = format!("{agy_model}|{allow_actions}");
 
-    let capture_path = if skip_capture {
-        None
-    } else {
-        match image_b64.filter(|s| !s.is_empty()) {
-            Some(b64) => save_capture_for_agy(b64),
-            None => capture::capture_screen_compact(None, 1024, 72)
-                .ok()
-                .and_then(|enc| save_capture_for_agy(&enc.base64_jpeg)),
-        }
-    };
-    let active_title = system_ctl::active_window().map(|w| w.title).unwrap_or_default();
+    let img_owned = image_b64.filter(|s| !s.is_empty()).map(|s| s.to_string());
+    let (capture_path, active_title) = tokio::task::spawn_blocking(move || {
+        let cap = if skip_capture {
+            None
+        } else {
+            match img_owned {
+                Some(b64) => save_capture_for_agy(&b64),
+                None => capture::capture_screen_compact(None, 896, 68)
+                    .ok()
+                    .and_then(|enc| save_capture_for_agy(&enc.base64_jpeg)),
+            }
+        };
+        let title = system_ctl::active_window().map(|w| w.title).unwrap_or_default();
+        (cap, title)
+    })
+    .await
+    .unwrap_or((None, String::new()));
 
     let prev_deck_id = state
         .active_deck

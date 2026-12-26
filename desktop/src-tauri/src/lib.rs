@@ -36,8 +36,11 @@ pub mod desktop {
     }
 
     #[tauri::command]
-    fn save_settings(state: State<'_, Arc<AppState>>, settings: AppSettings) -> Result<(), String> {
-        settings.save()?;
+    async fn save_settings(state: State<'_, Arc<AppState>>, settings: AppSettings) -> Result<(), String> {
+        let to_save = settings.clone();
+        tokio::task::spawn_blocking(move || to_save.save())
+            .await
+            .map_err(|e| format!("save_settings join error: {e}"))??;
         if let Ok(mut guard) = state.settings.lock() {
             *guard = settings;
         }
@@ -45,13 +48,17 @@ pub mod desktop {
     }
 
     #[tauri::command]
-    fn save_api_key(key: String) -> Result<(), String> {
-        keyring::save_api_key(&key)
+    async fn save_api_key(key: String) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || keyring::save_api_key(&key))
+            .await
+            .map_err(|e| format!("save_api_key join error: {e}"))?
     }
 
     #[tauri::command]
-    fn has_api_key() -> bool {
-        keyring::get_api_key().is_some()
+    async fn has_api_key() -> bool {
+        tokio::task::spawn_blocking(|| keyring::get_api_key().is_some())
+            .await
+            .unwrap_or(false)
     }
 
     #[tauri::command]
@@ -112,7 +119,7 @@ pub mod desktop {
     }
 
     #[tauri::command]
-    fn finish_lasso(
+    async fn finish_lasso(
         app: AppHandle,
         state: State<'_, Arc<AppState>>,
         rect: Option<HitRect>,
@@ -133,9 +140,14 @@ pub mod desktop {
             }
         });
 
-        let max_w = if physical_rect.is_some() { 896 } else { 1280 };
-        let quality = if physical_rect.is_some() { 78 } else { 74 };
-        let enc = capture::capture_screen_compact(physical_rect, max_w, quality)?;
+        let max_w = if physical_rect.is_some() { 896 } else { 1152 };
+        let quality = if physical_rect.is_some() { 76 } else { 70 };
+        let enc = tokio::task::spawn_blocking(move || {
+            capture::capture_screen_compact(physical_rect, max_w, quality)
+        })
+        .await
+        .map_err(|e| format!("capture join error: {e}"))??;
+
         let saved = LastCapture {
             base64_jpeg: enc.base64_jpeg,
             width: enc.width,
@@ -151,13 +163,24 @@ pub mod desktop {
     }
 
     #[tauri::command]
-    fn detect_agy() -> AgyStatus {
-        agy::detect_agy()
+    async fn detect_agy() -> AgyStatus {
+        tokio::task::spawn_blocking(agy::detect_agy)
+            .await
+            .unwrap_or_else(|_| AgyStatus {
+                installed: false,
+                path: None,
+                version: None,
+                mcp_config_path: agy::agy_mcp_config_path().to_string_lossy().to_string(),
+                mcp_connected: false,
+                bundled_mcp_path: None,
+            })
     }
 
     #[tauri::command]
-    fn connect_koko_mcp() -> Result<ConnectMcpResult, String> {
-        agy::connect_koko_mcp()
+    async fn connect_koko_mcp() -> Result<ConnectMcpResult, String> {
+        tokio::task::spawn_blocking(agy::connect_koko_mcp)
+            .await
+            .map_err(|e| format!("connect_koko_mcp join error: {e}"))?
     }
 
     #[tauri::command]
@@ -323,44 +346,41 @@ pub mod desktop {
         });
     }
 
-    /// Lag-free 30Hz loop on Windows handling BOTH:
-    ///  1) Click-through pass-through (plus temporary pause when Koko clicks the OS!)
-    ///  2) Global cursor eye-tracking everywhere on screen (`koko://cursor`)
-    /// Caches scale_factor & outer_position (refreshing every ~2s) so we never spam UI-thread IPC!
+    /// Zero-UI-thread-roundtrip loop on Windows handling BOTH:
+    ///  1) 40Hz crisp click-through hit-testing (zero SendMessage calls!)
+    ///  2) 20Hz global cursor eye-tracking (`koko://cursor`, >= 8px deadzone so WebView2 stays ice-cold)
     #[cfg(windows)]
-    fn spawn_cursor_and_hit_loop(app: AppHandle, state: Arc<AppState>) {
+    fn spawn_cursor_and_hit_loop(
+        app: AppHandle,
+        state: Arc<AppState>,
+        scale: f64,
+        ox: i32,
+        oy: i32,
+    ) {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
         std::thread::spawn(move || {
+            let safe_scale = if scale > 0.1 { scale } else { 1.0 };
             let mut last_ignore = true;
             let mut last_cx = -9999.0f64;
             let mut last_cy = -9999.0f64;
-            let mut cached_scale = 1.0f64;
-            let mut cached_ox = 0i32;
-            let mut cached_oy = 0i32;
             let mut ticks: u64 = 0;
 
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(33));
+                std::thread::sleep(std::time::Duration::from_millis(25));
                 let Some(win) = app.get_webview_window("overlay") else { continue };
-                if ticks % 60 == 0 {
-                    cached_scale = win.scale_factor().unwrap_or(1.0);
-                    let origin = win.outer_position().unwrap_or_default();
-                    cached_ox = origin.x;
-                    cached_oy = origin.y;
-                }
                 ticks = ticks.wrapping_add(1);
 
                 let mut pt = POINT::default();
                 if unsafe { GetCursorPos(&mut pt) }.is_err() {
                     continue;
                 }
-                let lx = ((pt.x - cached_ox) as f64) / cached_scale;
-                let ly = ((pt.y - cached_oy) as f64) / cached_scale;
+                let lx = ((pt.x - ox) as f64) / safe_scale;
+                let ly = ((pt.y - oy) as f64) / safe_scale;
 
-                // Broadcast global cursor only on meaningful movement (>= 4px)
-                if (lx - last_cx).abs() >= 4.0 || (ly - last_cy).abs() >= 4.0 {
+                // Broadcast global cursor at most 20Hz and only on >= 8px moves (eyes smooth-lerp at 60fps in Canvas!)
+                if ticks % 2 == 0 && ((lx - last_cx).abs() >= 8.0 || (ly - last_cy).abs() >= 8.0) {
                     last_cx = lx;
                     last_cy = ly;
                     let _ = app.emit("koko://cursor", json!({ "x": lx, "y": ly }));
@@ -561,7 +581,11 @@ pub mod desktop {
                 });
 
                 #[cfg(windows)]
-                spawn_cursor_and_hit_loop(handle, bridge_state.clone());
+                {
+                    let scale = win.scale_factor().unwrap_or(1.0);
+                    let origin = win.outer_position().unwrap_or_default();
+                    spawn_cursor_and_hit_loop(handle, bridge_state.clone(), scale, origin.x, origin.y);
+                }
 
                 Ok(())
             })
