@@ -110,7 +110,44 @@ export interface AppSettings {
   allow_agent_actions: boolean;
   shortcut: string;
   credit_pool_usd: number;
+  user_name: string;
+  onboarding_complete: boolean;
+  wake_word_enabled: boolean;
+  start_with_windows: boolean;
 }
+
+export interface KokoVoiceOption {
+  id: 'Kore' | 'Puck' | 'Leda' | 'Charon' | 'Aoede' | 'Zephyr';
+  tone: string;
+  desc: string;
+}
+
+export const KOKO_VOICES: KokoVoiceOption[] = [
+  { id: 'Kore', tone: 'Firm · Clear', desc: 'Crisp, focused explainer for docs & code' },
+  { id: 'Puck', tone: 'Upbeat · Quick', desc: 'Snappy, energetic everyday companion' },
+  { id: 'Leda', tone: 'Light · Warm', desc: 'Gentle, calm tone for late-night reading' },
+  { id: 'Charon', tone: 'Deep · Steady', desc: 'Composed, grounded analytical voice' },
+  { id: 'Aoede', tone: 'Breezy · Natural', desc: 'Conversational, fluid back-and-forth' },
+  { id: 'Zephyr', tone: 'Bright · Crisp', desc: 'Airy, clear delivery with tight pacing' },
+];
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  ai_backend: 'gemini',
+  agy_model: '',
+  model_tier: 'saver',
+  default_mode: 'voice',
+  voice_name: 'Kore',
+  daily_budget_usd: 1.0,
+  allow_mcp_control: true,
+  allow_mcp_input: false,
+  allow_agent_actions: true,
+  shortcut: 'Ctrl+Alt+K',
+  credit_pool_usd: 80,
+  user_name: '',
+  onboarding_complete: false,
+  wake_word_enabled: true,
+  start_with_windows: false,
+};
 
 export interface TokenLedger {
   today_date: string;

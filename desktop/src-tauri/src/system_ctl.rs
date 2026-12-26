@@ -230,6 +230,7 @@ pub fn execute_agent_tool(
             if let Some(topic) = deck["topic"].as_str() {
                 memory::append_turn("koko", topic);
             }
+            state.trigger_window_action("show_deck", deck.clone());
             state.emit_event("koko://deck", deck);
             (json!({ "ok": true, "cards": card_count }), None)
         }
@@ -242,9 +243,14 @@ pub fn execute_agent_tool(
         }
         "annotate_screen" => {
             let items = args["items"].as_array().cloned().unwrap_or_default();
-            let ttl_sec = args["ttl_sec"].as_u64().unwrap_or(14).clamp(2, 60);
+            let ttl_sec = args["ttl_sec"].as_u64().unwrap_or(12).clamp(2, 60);
             let count = items.len();
-            state.emit_event("koko://annotations", json!({ "items": items, "ttl_sec": ttl_sec }));
+            let payload = json!({ "items": items, "ttl_sec": ttl_sec, "batch_id": now_epoch_ms() });
+            if let Ok(mut g) = state.annotations.lock() {
+                *g = Some(payload.clone());
+            }
+            state.trigger_window_action("show_annotations", payload.clone());
+            state.emit_event("koko://annotations", payload);
             (json!({ "ok": true, "count": count }), None)
         }
         "list_windows" => {
@@ -783,6 +789,107 @@ fn win_shell_open(target: &str) -> Result<(), String> {
         return Err(format!("ShellExecuteW failed with code {}", res.0 as isize));
     }
     Ok(())
+}
+
+/// Safely opens an http/https URL in the user's default browser without spawning a shell.
+pub fn open_url_external(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http:// and https:// URLs are allowed".into());
+    }
+    #[cfg(windows)]
+    {
+        return win_shell_open(trimmed);
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+/// Configures `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\koko` for Start-with-Windows.
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        };
+
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let val_name: Vec<u16> = "koko".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = HKEY::default();
+
+        unsafe {
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if status.is_err() {
+                return Err(format!("RegCreateKeyExW failed: {status:?}"));
+            }
+            if enabled {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("Failed to locate koko.exe: {e}"))?;
+                let cmd_str = format!("\"{}\" --minimized", exe.to_string_lossy());
+                let wide: Vec<u16> = cmd_str.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                let set_res = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes));
+                let _ = RegCloseKey(hkey);
+                if set_res.is_err() {
+                    return Err(format!("RegSetValueExW failed: {set_res:?}"));
+                }
+            } else {
+                let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+                let _ = RegCloseKey(hkey);
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
+}
+
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        };
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let val_name: Vec<u16> = "koko".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, KEY_QUERY_VALUE, &mut hkey).is_err() {
+                return false;
+            }
+            let ok = RegQueryValueExW(hkey, PCWSTR(val_name.as_ptr()), None, None, None, None).is_ok();
+            let _ = RegCloseKey(hkey);
+            return ok;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]

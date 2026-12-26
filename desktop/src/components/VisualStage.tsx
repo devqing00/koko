@@ -9,11 +9,12 @@ import { CodeDiffCardView } from './primitives/CodeDiffCard';
 interface VisualStageProps {
   deck: VisualDeck;
   dockRect?: { x: number; y: number; w: number; h: number };
+  layout?: 'auto' | 'right-stack';
   onAction: (prompt: string) => void;
   onFocusPoint: (pt: { x: number; y: number } | null) => void;
 }
 
-export function VisualStage({ deck, dockRect, onAction, onFocusPoint }: VisualStageProps) {
+export function VisualStage({ deck, dockRect, layout = 'auto', onAction, onFocusPoint }: VisualStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [positions, setPositions] = useState<{ x: number; y: number }[]>(() =>
     deck.cards.map((_, i) => ({ x: 760, y: 74 + i * 210 }))
@@ -32,7 +33,27 @@ export function VisualStage({ deck, dockRect, onAction, onFocusPoint }: VisualSt
     const sizes = els.map((el) => ({ w: el.offsetWidth || 356, h: el.offsetHeight || 200 }));
     const vp = { w: window.innerWidth, h: window.innerHeight };
     const avoidRect = dockRect ?? { x: vp.w - 420, y: vp.h - 76, w: 392, h: 48 };
-    setPositions(placeVisualCards(sizes, vp, avoidRect, deck.anchorRect));
+    if (layout === 'right-stack') {
+      // Deterministic editorial stack: right column first, overflow aligns under the anchor window.
+      const gap = 16;
+      const top = 74;
+      const limit = avoidRect.y - gap;
+      const out: { x: number; y: number }[] = [];
+      let yRight = top;
+      let yLeft = deck.anchorRect ? deck.anchorRect.y + deck.anchorRect.h + 24 : top;
+      for (const s of sizes) {
+        if (yRight + s.h <= limit || out.length === 0) {
+          out.push({ x: vp.w - 20 - s.w, y: yRight });
+          yRight += s.h + gap;
+        } else {
+          out.push({ x: deck.anchorRect ? deck.anchorRect.x : 20, y: yLeft });
+          yLeft += s.h + gap;
+        }
+      }
+      setPositions(out);
+    } else {
+      setPositions(placeVisualCards(sizes, vp, avoidRect, deck.anchorRect));
+    }
     setOffsets(deck.cards.map(() => ({ x: 0, y: 0 })));
     setDismissed(deck.cards.map(() => false));
   }, [deck.id]);

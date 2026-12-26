@@ -175,6 +175,7 @@ async fn push_visual(
         memory::append_turn("mcp", topic);
     }
 
+    state.trigger_window_action("show_deck", deck.clone());
     state.emit_event("koko://deck", deck);
     state.emit_event("koko://mcp-activity", json!({ "action": "visual", "cards": card_count }));
     Ok(Json(json!({ "ok": true, "cards": card_count })))
@@ -199,6 +200,9 @@ async fn overlay_control(
         if let Ok(mut active) = state.active_deck.lock() {
             *active = None;
         }
+        state.trigger_window_action("hide_cards", json!({}));
+    } else if req.action == "request_lasso" {
+        state.trigger_window_action("open_lasso", json!({}));
     }
     state.emit_event(
         "koko://overlay-cmd",
@@ -331,13 +335,34 @@ async fn annotate_screen(
     check_mcp_enabled(&state)?;
 
     let count = req.items.len();
-    let ttl_sec = req.ttl_sec.unwrap_or(14).clamp(2, 60);
-    state.emit_event(
-        "koko://annotations",
-        json!({ "items": req.items, "ttl_sec": ttl_sec }),
-    );
+    let ttl_sec = req.ttl_sec.unwrap_or(12).clamp(2, 60);
+    let payload = json!({ "items": req.items, "ttl_sec": ttl_sec, "batch_id": crate::state::now_epoch_ms() });
+    if let Ok(mut g) = state.annotations.lock() {
+        *g = Some(payload.clone());
+    }
+    state.trigger_window_action("show_annotations", payload.clone());
+    state.emit_event("koko://annotations", payload);
     state.emit_event("koko://mcp-activity", json!({ "action": "annotate", "count": count }));
     Ok(Json(json!({ "ok": true, "count": count })))
+}
+
+#[derive(Deserialize)]
+struct WsAuthQuery {
+    token: Option<String>,
+}
+
+async fn live_ws_upgrade(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<WsAuthQuery>,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    if q.token.as_deref().map(str::trim) != Some(state.bridge_token.as_str()) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized WebSocket token" })),
+        ));
+    }
+    Ok(ws.on_upgrade(move |socket| crate::live::handle_live_ws(socket, state)))
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -352,6 +377,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/clipboard", post(clipboard))
         .route("/open", post(open_target))
         .route("/annotate", post(annotate_screen))
+        .route("/live-ws", get(live_ws_upgrade))
         .with_state(state)
 }
 

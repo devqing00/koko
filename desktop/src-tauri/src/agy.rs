@@ -731,7 +731,12 @@ async fn run_oneshot_fallback(
     // Execute any optional spatial annotations or direct screen actions returned in the JSON deck!
     if let Some(annots) = deck.get("annotations").and_then(|a| a.as_array()) {
         if !annots.is_empty() {
-            state.emit_event("koko://annotations", json!({ "items": annots, "ttl_sec": 14 }));
+            let payload = json!({ "items": annots, "ttl_sec": 12, "batch_id": crate::state::now_epoch_ms() });
+            if let Ok(mut g) = state.annotations.lock() {
+                *g = Some(payload.clone());
+            }
+            state.trigger_window_action("show_annotations", payload.clone());
+            state.emit_event("koko://annotations", payload);
         }
     }
     if allow_actions {

@@ -1,6 +1,6 @@
 [package]
 name = "koko"
-version = "1.0.0"
+version = "2.0.0"
 description = "koko — tactile, token-efficient Windows screen companion & MCP bridge"
 edition = "2021"
 
@@ -34,7 +34,7 @@ tauri-plugin-single-instance = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "process", "io-util"] }
-axum = "0.7"
+axum = { version = "0.7", features = ["ws"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["rustls-tls-webpki-roots", "connect"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
@@ -54,6 +54,7 @@ windows = { version = "0.58", features = [
   "Win32_Security_Credentials",
   "Win32_System_DataExchange",
   "Win32_System_Memory",
+  "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",

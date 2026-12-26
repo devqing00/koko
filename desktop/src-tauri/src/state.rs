@@ -89,6 +89,14 @@ impl ModelTier {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub user_name: String,
+    #[serde(default)]
+    pub onboarding_complete: bool,
+    #[serde(default = "default_true")]
+    pub wake_word_enabled: bool,
+    #[serde(default)]
+    pub start_with_windows: bool,
     #[serde(default = "default_backend")]
     pub ai_backend: String, // "auto" | "antigravity" | "gemini"
     #[serde(default)]
@@ -98,7 +106,7 @@ pub struct AppSettings {
     #[serde(default = "default_mode")]
     pub default_mode: String, // "silent" | "voice"
     #[serde(default = "default_voice")]
-    pub voice_name: String, // "Kore" | "Puck" | "Charon" | "Aoede"
+    pub voice_name: String, // "Kore" | "Puck" | "Leda" | "Charon" | "Aoede" | "Zephyr"
     #[serde(default = "default_budget")]
     pub daily_budget_usd: f64,
     #[serde(default = "default_true")]
@@ -118,12 +126,16 @@ fn default_mode() -> String { "silent".into() }
 fn default_voice() -> String { "Kore".into() }
 fn default_budget() -> f64 { 1.00 }
 fn default_true() -> bool { true }
-fn default_shortcut() -> String { "Ctrl+Shift+K".into() }
+fn default_shortcut() -> String { "Ctrl+Alt+K".into() }
 fn default_credit_pool() -> f64 { 80.0 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            user_name: String::new(),
+            onboarding_complete: false,
+            wake_word_enabled: true,
+            start_with_windows: false,
             ai_backend: default_backend(),
             agy_model: String::new(),
             model_tier: ModelTier::Saver,
@@ -378,8 +390,11 @@ pub struct AppState {
     pub hit_regions: Mutex<Vec<HitRect>>,
     pub last_capture: Mutex<Option<LastCapture>>,
     pub active_deck: Mutex<Option<serde_json::Value>>,
+    pub annotations: Mutex<Option<serde_json::Value>>,
+    pub lasso_mode: Mutex<String>,
     pub bridge_token: String,
     pub emitter: Mutex<Option<Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>>>,
+    pub window_action: Mutex<Option<Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>>>,
     pub agent_abort: AtomicBool,
     pub clickthrough_pause_until_ms: AtomicU64,
     pub live_tx: Mutex<Option<UnboundedSender<crate::live::LiveClientMsg>>>,
@@ -395,8 +410,11 @@ impl AppState {
             hit_regions: Mutex::new(Vec::new()),
             last_capture: Mutex::new(None),
             active_deck: Mutex::new(None),
+            annotations: Mutex::new(None),
+            lasso_mode: Mutex::new("idle".into()),
             bridge_token,
             emitter: Mutex::new(None),
+            window_action: Mutex::new(None),
             agent_abort: AtomicBool::new(false),
             clickthrough_pause_until_ms: AtomicU64::new(0),
             live_tx: Mutex::new(None),
@@ -408,6 +426,14 @@ impl AppState {
         if let Ok(guard) = self.emitter.lock() {
             if let Some(cb) = guard.as_ref() {
                 cb(event, payload);
+            }
+        }
+    }
+
+    pub fn trigger_window_action(&self, action: &str, payload: serde_json::Value) {
+        if let Ok(guard) = self.window_action.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb(action, payload);
             }
         }
     }

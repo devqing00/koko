@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default permissions for Koko transparent overlay window",
-  "windows": ["overlay"],
+  "description": "Default permissions for Koko v4 multi-window desktop architecture",
+  "windows": ["settings", "hud", "card-0", "card-1", "card-2", "lasso"],
   "permissions": [
     "core:default",
     "core:event:allow-listen",
@@ -13,6 +13,9 @@
     "core:window:allow-hide",
     "core:window:allow-set-size",
     "core:window:allow-set-position",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close",
+    "core:window:allow-center",
     "global-shortcut:allow-register",
     "global-shortcut:allow-unregister"
   ]
