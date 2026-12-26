@@ -33,8 +33,55 @@ pub struct AgyDaemon {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr_buf: Arc<std::sync::Mutex<String>>,
     config_sig: String,
     turn_count: u32,
+}
+
+fn extract_step_tool_name(v: &Value) -> Option<&str> {
+    v["tool_name"]
+        .as_str()
+        .or_else(|| v["step_update"]["tool_name"].as_str())
+        .or_else(|| v["step_update"]["tool_info"]["name"].as_str())
+}
+
+fn extract_step_text_delta(v: &Value) -> Option<&str> {
+    v["text_delta"]
+        .as_str()
+        .or_else(|| v["step_update"]["text_delta"].as_str())
+        .or_else(|| v["step_update"]["delta"].as_str())
+}
+
+fn extract_step_full_text(v: &Value) -> Option<&str> {
+    let step_type = v["step_type"]
+        .as_str()
+        .or_else(|| v["step_update"]["step_type"].as_str())
+        .unwrap_or("");
+    if step_type == "agent_response" {
+        return v["text"]
+            .as_str()
+            .or_else(|| v["response"].as_str())
+            .or_else(|| v["step_update"]["text"].as_str())
+            .or_else(|| v["step_update"]["response"].as_str())
+            .or_else(|| v["step_update"]["content"].as_str());
+    }
+    None
+}
+
+fn extract_result_text(v: &Value) -> Option<String> {
+    if let Some(s) = v["response"]
+        .as_str()
+        .or_else(|| v["result"]["response"].as_str())
+        .or_else(|| v["output"].as_str())
+        .or_else(|| v["text"].as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(s.to_string());
+    }
+    if let Some(obj) = v.get("structured_output").filter(|o| o.is_object()) {
+        return Some(obj.to_string());
+    }
+    None
 }
 
 impl AgyDaemon {
@@ -44,17 +91,21 @@ impl AgyDaemon {
             .arg("stream-json")
             .arg("--output-format")
             .arg("stream-json")
-            .arg("--effort")
-            .arg("low")
+            .arg("--add-dir")
+            .arg(data_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
-        if allow_actions {
-            cmd.arg("--mode").arg("auto");
-        }
-        if !agy_model.is_empty() {
+        // Only emit --effort when no explicit --model is set (per agy CLI grammar)
+        if agy_model.is_empty() {
+            cmd.arg("--effort").arg("low");
+        } else {
             cmd.arg("--model").arg(agy_model);
+        }
+        // In headless mode, allow screenshot reads & MCP calls without silent soft-denials
+        if allow_actions {
+            cmd.arg("--dangerously-skip-permissions");
         }
         #[cfg(windows)]
         {
@@ -66,12 +117,34 @@ impl AgyDaemon {
             .map_err(|e| format!("Failed launching warm Antigravity daemon (`agy`): {e}"))?;
         let stdin = child.stdin.take().ok_or("Failed to capture agy stdin")?;
         let stdout = child.stdout.take().ok_or("Failed to capture agy stdout")?;
+        let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let buf_clone = stderr_buf.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut err_line = String::new();
+                while let Ok(n) = reader.read_line(&mut err_line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut g) = buf_clone.lock() {
+                        g.push_str(&err_line);
+                        if g.len() > 2048 {
+                            let cut = g.len() - 1024;
+                            g.drain(..cut);
+                        }
+                    }
+                    err_line.clear();
+                }
+            });
+        }
         let config_sig = format!("{agy_model}|{allow_actions}");
 
         Ok(Self {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            stderr_buf,
             config_sig,
             turn_count: 0,
         })
@@ -81,7 +154,17 @@ impl AgyDaemon {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    fn recent_stderr(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
     async fn send_turn(&mut self, content: &str, state: &AppState) -> Result<String, String> {
+        if let Ok(mut g) = self.stderr_buf.lock() {
+            g.clear();
+        }
         let user_line = json!({
             "event": "user",
             "message": { "content": content }
@@ -97,6 +180,7 @@ impl AgyDaemon {
             .map_err(|e| format!("Failed flushing agy stdin: {e}"))?;
 
         let mut streamed_text = String::new();
+        let mut last_agent_text = String::new();
         let mut line = String::new();
 
         loop {
@@ -110,7 +194,11 @@ impl AgyDaemon {
             .map_err(|e| format!("Failed reading agy stream: {e}"))?;
 
             if read_res == 0 {
-                return Err("Antigravity daemon exited unexpectedly (check `agy` login)".into());
+                let err_tail = self.recent_stderr();
+                if !err_tail.is_empty() {
+                    return Err(format!("Antigravity exited: {}", memory::truncate_chars(&err_tail, 180)));
+                }
+                return Err("Antigravity daemon exited unexpectedly (run `agy` in terminal to sign in)".into());
             }
 
             let trimmed = line.trim();
@@ -125,35 +213,58 @@ impl AgyDaemon {
             match ev {
                 "init" => continue,
                 "step_update" => {
-                    if let Some(tool) = v["tool_name"].as_str() {
+                    if let Some(tool) = extract_step_tool_name(&v) {
                         state.emit_event(
                             "koko://agy-step",
-                            json!({ "kind": "tool", "label": format!("Antigravity · {tool}") }),
+                            json!({ "kind": "tool", "tool_name": tool, "label": format!("Antigravity · {tool}") }),
                         );
-                    } else if let Some(delta) = v["text_delta"].as_str() {
+                    }
+                    if let Some(delta) = extract_step_text_delta(&v) {
                         streamed_text.push_str(delta);
                         state.emit_event(
                             "koko://agy-step",
                             json!({ "kind": "delta", "label": "Antigravity · Streaming…" }),
                         );
                     }
+                    if let Some(full) = extract_step_full_text(&v) {
+                        if !full.trim().is_empty() {
+                            last_agent_text = full.to_string();
+                        }
+                    }
                 }
                 "result" => {
                     self.turn_count += 1;
-                    if let Some(err) = v["error"].as_str().filter(|s| !s.is_empty()) {
+                    if let Some(err) = v["error"]
+                        .as_str()
+                        .or_else(|| v["result"]["error"].as_str())
+                        .filter(|s| !s.is_empty())
+                    {
                         return Err(format!("Antigravity error: {}", memory::truncate_chars(err, 180)));
                     }
-                    let status = v["status"].as_str().unwrap_or("ok");
+                    let status = v["status"]
+                        .as_str()
+                        .or_else(|| v["result"]["status"].as_str())
+                        .unwrap_or("ok");
                     if status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed") {
-                        return Err(format!("Antigravity turn failed ({status})"));
+                        let err_tail = self.recent_stderr();
+                        return Err(if err_tail.is_empty() {
+                            format!("Antigravity turn failed ({status})")
+                        } else {
+                            format!("Antigravity failed ({status}): {}", memory::truncate_chars(&err_tail, 160))
+                        });
                     }
-                    if let Some(resp) = v["response"].as_str().filter(|s| !s.trim().is_empty()) {
-                        return Ok(resp.to_string());
+                    if let Some(resp) = extract_result_text(&v) {
+                        return Ok(resp);
                     }
-                    return Ok(streamed_text);
+                    if !streamed_text.trim().is_empty() {
+                        return Ok(streamed_text);
+                    }
+                    if !last_agent_text.trim().is_empty() {
+                        return Ok(last_agent_text);
+                    }
+                    return Ok(String::new());
                 }
                 _ => {
-                    // Handle direct error event envelopes cleanly
                     if let Some(err) = v["error"].as_str().filter(|s| !s.is_empty()) {
                         return Err(format!("Antigravity error: {}", memory::truncate_chars(err, 180)));
                     }
@@ -508,12 +619,55 @@ pub async fn ask_antigravity(
     let daemon = daemon_guard.as_mut().unwrap();
     let is_first_turn = daemon.turn_count == 0;
 
+async fn run_oneshot_fallback(
+    bin: &PathBuf,
+    agy_model: &str,
+    allow_actions: bool,
+    turn_prompt: &str,
+) -> Result<String, String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("-p")
+        .arg(turn_prompt)
+        .arg("--output-format")
+        .arg("json")
+        .arg("--add-dir")
+        .arg(data_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if agy_model.is_empty() {
+        cmd.arg("--effort").arg("low");
+    } else {
+        cmd.arg("--model").arg(agy_model);
+    }
+    if allow_actions {
+        cmd.arg("--dangerously-skip-permissions");
+    }
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(75), cmd.output())
+        .await
+        .map_err(|_| "Antigravity fallback timed out".to_string())?
+        .map_err(|e| format!("Failed running agy fallback: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !stdout.is_empty() {
+        return Ok(stdout);
+    }
+    if !stderr.is_empty() {
+        return Err(format!("Antigravity CLI error: {}", memory::truncate_chars(&stderr, 180)));
+    }
+    Err("Antigravity returned an empty reply — run `agy` once in PowerShell to verify login.".into())
+}
+
     // On turn 0 include the compact Koko schema prompt once; subsequent warm turns stay ultra-lean!
     let mut turn_prompt = String::new();
     if is_first_turn {
         turn_prompt.push_str(KOKO_SYSTEM_PROMPT);
         turn_prompt.push_str(
-            "\nIf `koko` MCP tools are available (`koko_show_visual`, `koko_annotate`, `koko_input_action`), use them directly; otherwise reply ONLY with valid VisualDeck JSON.\n\n",
+            "\nOptional extras in your JSON: \"annotations\":[{\"kind\":\"arrow\"|\"circle\"|\"box\"|\"pin\",\"x\":0..1000,\"y\":0..1000,\"x2\":0..1000,\"y2\":0..1000,\"label\":\"short\"}] and \"actions\":[{\"name\":\"click_at\"|\"type_text\"|\"press_hotkey\"|\"scroll_screen\"|\"open_app_or_url\",\"args\":{...}}]. If `koko` MCP tools are available, you may call them directly; ALWAYS also return concise VisualDeck JSON.\n\n",
         );
     }
     if !active_title.is_empty() {
@@ -524,15 +678,18 @@ pub async fn ask_antigravity(
     }
     turn_prompt.push_str(prompt);
 
-    let raw_reply = match daemon.send_turn(&turn_prompt, state).await {
-        Ok(r) => r,
+    let (mut raw_reply, stderr_hint) = match daemon.send_turn(&turn_prompt, state).await {
+        Ok(r) => (r, daemon.recent_stderr()),
         Err(e) => {
-            // Drop dead daemon so next turn starts fresh cleanly
             if let Some(mut dead) = daemon_guard.take() {
                 drop(dead.stdin);
                 let _ = dead.child.kill().await;
             }
-            return Err(e);
+            // Retry once via one-shot `-p` before surfacing error
+            match run_oneshot_fallback(&bin, &agy_model, allow_actions, &turn_prompt).await {
+                Ok(fallback_text) => (fallback_text, String::new()),
+                Err(_) => return Err(e),
+            }
         }
     };
     drop(daemon_guard);
@@ -543,7 +700,38 @@ pub async fn ask_antigravity(
         if id != prev_deck_id { Some(d.clone()) } else { None }
     });
 
+    // If stream-json returned empty AND MCP didn't push a deck, retry once with one-shot `agy -p`!
+    if live_mcp_deck.is_none() && raw_reply.trim().is_empty() {
+        raw_reply = match run_oneshot_fallback(&bin, &agy_model, allow_actions, &turn_prompt).await {
+            Ok(txt) if !txt.trim().is_empty() => txt,
+            Ok(_) => {
+                if !stderr_hint.is_empty() {
+                    return Err(format!("Antigravity returned empty: {}", memory::truncate_chars(&stderr_hint, 180)));
+                }
+                return Err("Antigravity returned an empty reply — run `agy` in PowerShell to confirm login & permissions.".into());
+            }
+            Err(e) => return Err(e),
+        };
+    }
+
     let deck = live_mcp_deck.unwrap_or_else(|| parse_agy_output_to_deck(&raw_reply, prompt));
+
+    // Execute any optional spatial annotations or direct screen actions returned in the JSON deck!
+    if let Some(annots) = deck.get("annotations").and_then(|a| a.as_array()) {
+        if !annots.is_empty() {
+            state.emit_event("koko://annotations", json!({ "items": annots, "ttl_sec": 14 }));
+        }
+    }
+    if allow_actions {
+        if let Some(actions) = deck.get("actions").and_then(|a| a.as_array()) {
+            for act in actions.iter().take(4) {
+                if let Some(name) = act["name"].as_str() {
+                    let args = act.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let _ = system_ctl::execute_agent_tool(state, name, &args, true);
+                }
+            }
+        }
+    }
 
     if let Ok(mut cache) = state.cache.lock() {
         cache.insert(cache_key, deck.clone());

@@ -236,39 +236,75 @@ export function App() {
       return;
     }
 
-    // If running on Antigravity Quota (or no Gemini API key yet), use Free Voice STT/TTS -> warm `agy` daemon!
+    // If running on Antigravity Quota (or no Gemini API key yet), use Smart Duplex FreeVoiceEngine -> warm `agy`!
     const useAgyVoice = settings.ai_backend === 'antigravity' || (settings.ai_backend === 'auto' && !hasKey);
     if (useAgyVoice) {
       const fv = new FreeVoiceEngine();
       freeVoiceRef.current = fv;
+      let turnSeq = 0;
+
       const started = fv.start(
-        (interim) => setLiveTranscript(interim.slice(0, 34)),
+        (interim) => {
+          setLiveTranscript(interim.slice(0, 36));
+        },
         async (spoken) => {
+          const lower = spoken.toLowerCase().trim();
+          // 0ms / 0-token instant local voice fast-path commands
+          if (lower === 'stop' || lower === 'cancel' || lower === 'be quiet' || lower === 'shut up') {
+            turnSeq++;
+            fv.interruptSpeech();
+            setLivePhase('listening');
+            setLiveTranscript('Listening…');
+            setMood('listening');
+            return;
+          }
+          if (lower === 'clear' || lower === 'clear screen' || lower === 'close cards' || lower === 'hide') {
+            setDeck(null);
+            setAnnotations([]);
+            setQuickSel(null);
+            setLivePhase('listening');
+            setLiveTranscript('Cleared · Listening');
+            setMood('listening');
+            bump();
+            return;
+          }
+          if (lower.includes('circle screen') || lower.includes('select area')) {
+            setLassoActive(true);
+            setMood('scanning');
+            bump();
+            return;
+          }
+
+          const myTurn = ++turnSeq;
           setLivePhase('acting');
-          setLiveTranscript(spoken.slice(0, 34));
+          setLiveTranscript(spoken.slice(0, 36));
           setMood('thinking');
           try {
             const { invoke } = await import('@tauri-apps/api/core');
             const res = await invoke<{ deck: VisualDeck }>('ask_koko', {
               req: { prompt: spoken, mode: 'voice' },
             });
+            // If user barged in with a newer command while this ran, discard stale reply!
+            if (myTurn !== turnSeq) return;
             setDeck({ ...res.deck, anchorRect: lassoRect || undefined });
             const reply = res.deck.say || res.deck.topic;
             setStatusLine(reply);
             setLivePhase('speaking');
-            setLiveTranscript(reply.slice(0, 34));
+            setLiveTranscript(reply.slice(0, 36));
             setMood('happy');
             bump();
             fv.speak(reply, setAudioLevel, () => {
+              if (myTurn !== turnSeq) return;
               setLivePhase('listening');
-              setLiveTranscript('Antigravity · Listening');
+              setLiveTranscript('Listening · speak anytime');
               setMood('listening');
             });
           } catch (err) {
+            if (myTurn !== turnSeq) return;
             const msg = String(err);
             setStatusLine(msg.slice(0, 72));
             setLivePhase('listening');
-            setLiveTranscript('Check Settings');
+            setLiveTranscript(msg.slice(0, 34));
             setMood('alert');
             if (msg.includes('AGY_NOT_FOUND')) setSettingsOpen(true);
           }
@@ -277,11 +313,18 @@ export function App() {
         (errMsg) => {
           setStatusLine(errMsg);
           void stopLive();
+        },
+        () => {
+          // Instant barge-in callback: user interrupted Koko mid-sentence
+          turnSeq++;
+          setLivePhase('listening');
+          setMood('listening');
+          bump();
         }
       );
       if (started) {
         setLivePhase('listening');
-        setLiveTranscript('Antigravity · Listening');
+        setLiveTranscript('Listening · speak anytime');
       }
       return;
     }

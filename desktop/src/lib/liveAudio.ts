@@ -188,15 +188,35 @@ export class LiveAudioPlayer {
 }
 
 /**
- * Free voice loop (WebView2 SpeechRecognition + natural Windows/Edge TTS)
+ * Smart continuous duplex voice engine (WebView2 SpeechRecognition + live WebAudio RMS + Windows/Edge TTS)
  * used automatically when running on Antigravity Quota (`agy`) with no Gemini API key.
+ *
+ * Key upgrades:
+ *  - Smart 850ms silence auto-endpointing (auto-runs commands immediately after natural speech pause)
+ *  - Echo-guard: filters out Koko's own TTS speaker output so it never replies to itself
+ *  - Instant barge-in: speaking over Koko cuts off TTS immediately and fires your new command
+ *  - Live WebAudio mic RMS stream so eyes & waveform react smoothly to your real voice
  */
 export class FreeVoiceEngine {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private rec: any = null;
   private active = false;
   private muted = false;
+  private speaking = false;
+  private lastSpokenNorm = '';
+  private spokenEndedAt = 0;
+
+  // Smart endpointing state
+  private pendingInterim = '';
+  private lastCommittedNorm = '';
+  private lastCommittedAt = 0;
+  private endpointTimer: number | null = null;
   private pulseTimer: number | null = null;
+
+  // Optional live mic RMS meter (purely visual, never sends audio)
+  private micCtx: AudioContext | null = null;
+  private micStream: MediaStream | null = null;
+  private micRaf: number | null = null;
 
   static isSupported(): boolean {
     if (typeof window === 'undefined') return false;
@@ -204,8 +224,26 @@ export class FreeVoiceEngine {
     return Boolean(w.SpeechRecognition || w.webkitSpeechRecognition);
   }
 
+  private static normalize(s: string): string {
+    return s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  private looksLikeSelfEcho(candidate: string): boolean {
+    if (!this.lastSpokenNorm) return false;
+    if (!this.speaking && performance.now() - this.spokenEndedAt > 900) return false;
+    const norm = FreeVoiceEngine.normalize(candidate);
+    if (!norm) return true;
+    if (this.lastSpokenNorm.includes(norm)) return true;
+    const words = norm.split(' ').filter((w) => w.length > 2);
+    if (words.length === 0) return true;
+    const spokenSet = new Set(this.lastSpokenNorm.split(' '));
+    const overlap = words.filter((w) => spokenSet.has(w)).length / words.length;
+    return overlap >= 0.55;
+  }
+
   setMuted(next: boolean) {
     this.muted = next;
+    this.clearEndpointTimer();
     if (next) {
       try {
         this.rec?.stop();
@@ -217,11 +255,72 @@ export class FreeVoiceEngine {
     }
   }
 
+  interruptSpeech() {
+    this.speaking = false;
+    this.spokenEndedAt = performance.now();
+    if (this.pulseTimer) {
+      window.clearInterval(this.pulseTimer);
+      this.pulseTimer = null;
+    }
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // ignore
+    }
+  }
+
+  private clearEndpointTimer() {
+    if (this.endpointTimer !== null) {
+      window.clearTimeout(this.endpointTimer);
+      this.endpointTimer = null;
+    }
+  }
+
+  private startMicMeter(onLevel: (lvl: number) => void) {
+    if (!navigator.mediaDevices?.getUserMedia) return;
+    navigator.mediaDevices
+      .getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false })
+      .then((stream) => {
+        if (!this.active) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const ctx = new AudioContext();
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const buf = new Uint8Array(analyser.frequencyBinCount);
+        this.micStream = stream;
+        this.micCtx = ctx;
+
+        const sample = () => {
+          if (!this.active) return;
+          if (!this.muted && !this.speaking) {
+            analyser.getByteTimeDomainData(buf);
+            let sq = 0;
+            for (let i = 0; i < buf.length; i++) {
+              const v = (buf[i] - 128) / 128;
+              sq += v * v;
+            }
+            const rms = Math.sqrt(sq / buf.length);
+            onLevel(Math.min(1, rms * 6.5));
+          }
+          this.micRaf = requestAnimationFrame(sample);
+        };
+        this.micRaf = requestAnimationFrame(sample);
+      })
+      .catch(() => {
+        // Mic visualizer is optional; SpeechRecognition still works without it
+      });
+  }
+
   start(
     onInterim: (text: string) => void,
     onFinal: (text: string) => void,
     onLevel: (lvl: number) => void,
-    onError: (msg: string) => void
+    onError: (msg: string) => void,
+    onBargeIn?: () => void
   ): boolean {
     const w = window as unknown as Record<string, unknown>;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -232,10 +331,35 @@ export class FreeVoiceEngine {
     }
     this.stop();
     this.active = true;
+    this.startMicMeter(onLevel);
+
     const rec = new Ctor();
     rec.continuous = true;
     rec.interimResults = true;
     rec.lang = 'en-US';
+
+    const commit = (raw: string) => {
+      this.clearEndpointTimer();
+      const cleaned = raw.trim();
+      if (!cleaned) return;
+      if (this.looksLikeSelfEcho(cleaned)) return;
+
+      const norm = FreeVoiceEngine.normalize(cleaned);
+      const now = performance.now();
+      // Prevent duplicate dispatch when SpeechRecognition emits isFinal right after our 850ms auto-commit
+      if (norm === this.lastCommittedNorm && now - this.lastCommittedAt < 2800) {
+        return;
+      }
+      this.lastCommittedNorm = norm;
+      this.lastCommittedAt = now;
+      this.pendingInterim = '';
+
+      if (this.speaking) {
+        this.interruptSpeech();
+        onBargeIn?.();
+      }
+      onFinal(cleaned);
+    };
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     rec.onresult = (ev: any) => {
@@ -248,20 +372,36 @@ export class FreeVoiceEngine {
         if (res.isFinal) finalText += t;
         else interim += t;
       }
-      if (interim.trim()) {
-        onLevel(0.65);
-        onInterim(interim.trim());
+
+      const trimmedInterim = interim.trim();
+      if (trimmedInterim) {
+        if (this.looksLikeSelfEcho(trimmedInterim)) return;
+        // Genuine user speech while Koko is speaking -> instant barge-in!
+        if (this.speaking && trimmedInterim.split(/\s+/).length >= 2) {
+          this.interruptSpeech();
+          onBargeIn?.();
+        }
+        this.pendingInterim = trimmedInterim;
+        onInterim(trimmedInterim);
+
+        // Smart 850ms silence auto-endpointing: run immediately without waiting 4s for browser isFinal!
+        this.clearEndpointTimer();
+        this.endpointTimer = window.setTimeout(() => {
+          if (this.active && !this.muted && this.pendingInterim) {
+            commit(this.pendingInterim);
+          }
+        }, 850);
       }
+
       if (finalText.trim()) {
-        onLevel(0.2);
-        onFinal(finalText.trim());
+        commit(finalText.trim());
       }
     };
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     rec.onerror = (ev: any) => {
       const code = String(ev?.error || 'mic-error');
-      if (code === 'no-speech' || code === 'aborted') return;
+      if (code === 'no-speech' || code === 'aborted' || code === 'network') return;
       onError(`Voice error: ${code}`);
     };
 
@@ -290,7 +430,7 @@ export class FreeVoiceEngine {
           // already running
         }
       }
-    }, 250);
+    }, 180);
   }
 
   speak(text: string, onLevel: (lvl: number) => void, onDone?: () => void) {
@@ -300,13 +440,16 @@ export class FreeVoiceEngine {
     }
     try {
       window.speechSynthesis.cancel();
+      this.speaking = true;
+      this.lastSpokenNorm = FreeVoiceEngine.normalize(text);
+
       const utt = new SpeechSynthesisUtterance(text);
       const voices = window.speechSynthesis.getVoices();
       const natural =
         voices.find((v) => /natural|aria|jenny|guy|google us/i.test(v.name) && v.lang.startsWith('en')) ||
         voices.find((v) => v.lang.startsWith('en'));
       if (natural) utt.voice = natural;
-      utt.rate = 1.06;
+      utt.rate = 1.08;
 
       if (this.pulseTimer) window.clearInterval(this.pulseTimer);
       let step = 0;
@@ -316,6 +459,8 @@ export class FreeVoiceEngine {
       }, 90);
 
       const finish = () => {
+        this.speaking = false;
+        this.spokenEndedAt = performance.now();
         if (this.pulseTimer) {
           window.clearInterval(this.pulseTimer);
           this.pulseTimer = null;
@@ -327,16 +472,31 @@ export class FreeVoiceEngine {
       utt.onerror = finish;
       window.speechSynthesis.speak(utt);
     } catch {
+      this.speaking = false;
       onDone?.();
     }
   }
 
   stop() {
     this.active = false;
+    this.speaking = false;
+    this.clearEndpointTimer();
     if (this.pulseTimer) {
       window.clearInterval(this.pulseTimer);
       this.pulseTimer = null;
     }
+    if (this.micRaf !== null) {
+      cancelAnimationFrame(this.micRaf);
+      this.micRaf = null;
+    }
+    try {
+      this.micStream?.getTracks().forEach((t) => t.stop());
+      void this.micCtx?.close();
+    } catch {
+      // ignore
+    }
+    this.micStream = null;
+    this.micCtx = null;
     try {
       this.rec?.stop();
     } catch {
