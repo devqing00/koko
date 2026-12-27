@@ -378,28 +378,66 @@ pub async fn ask_visual(state: &AppState, api_key: &str, req: AskRequest) -> Res
         body["generationConfig"]["responseMimeType"] = json!("application/json");
     }
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    );
-    let client = Client::new();
-    let resp = client
-        .post(url)
-        .header("x-goog-api-key", api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Network error reaching Gemini: {e}"))?;
-
-    let status = resp.status();
-    let payload: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid Gemini response JSON: {e}"))?;
-
-    if !status.is_success() {
-        let msg = payload["error"]["message"].as_str().unwrap_or("Gemini API error");
-        return Err(format!("HTTP {status}: {msg}"));
+    // Resilient call: preview models are frequently overloaded (HTTP 503/429). Retry with a short
+    // backoff, then fall through to stable models so the user never sees "too much traffic".
+    let mut chain: Vec<String> = vec![model.clone()];
+    for fb in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
+        if !chain.iter().any(|m| m == fb) {
+            chain.push(fb.to_string());
+        }
     }
+    let client = http_client();
+    let mut payload: Value = Value::Null;
+    let mut last_err = String::from("Gemini unavailable");
+    let mut ok = false;
+    let mut used_model = model.clone();
+    'models: for (mi, m) in chain.iter().enumerate() {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+        );
+        let attempts = if mi == 0 { 2 } else { 1 };
+        for attempt in 0..attempts {
+            let sent = client
+                .post(&url)
+                .header("x-goog-api-key", api_key)
+                .json(&body)
+                .send()
+                .await;
+            let resp = match sent {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("Network error reaching Gemini: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let v: Value = resp.json().await.unwrap_or(Value::Null);
+            if status.is_success() {
+                payload = v;
+                ok = true;
+                used_model = m.clone();
+                break 'models;
+            }
+            let msg = v["error"]["message"].as_str().unwrap_or("Gemini API error").to_string();
+            last_err = format!("HTTP {status}: {msg}");
+            let transient = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504);
+            if !transient {
+                // 400/403/404: bad key or model not available on this key, so try the next model
+                if matches!(status.as_u16(), 401 | 403) {
+                    break 'models;
+                }
+                continue 'models;
+            }
+            if attempt + 1 < attempts {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            }
+        }
+    }
+    if !ok {
+        return Err(last_err);
+    }
+    let model = used_model;
 
     let input_tokens = payload["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0);
     let output_tokens = payload["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(0);
@@ -484,4 +522,17 @@ mod tests {
         assert_eq!(v["topic"], "Test");
         assert_eq!(v["checked_by_code"], true);
     }
+}
+
+fn http_client() -> Client {
+    use std::sync::OnceLock;
+    static C: OnceLock<Client> = OnceLock::new();
+    C.get_or_init(|| {
+        Client::builder()
+            .timeout(std::time::Duration::from_secs(45))
+            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+    .clone()
 }

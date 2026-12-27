@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { KokoEyes } from '../components/KokoEyes';
-import { BinaryLiveClient, FreeVoiceEngine, WakeWordListener } from '../lib/liveAudio';
+import { BinaryLiveClient, FreeVoiceEngine, playWakeChime } from '../lib/liveAudio';
 import { formatError, ipcInvoke, ipcListen, isTauri, startNativeDrag } from '../lib/ipc';
 import { DEFAULT_SETTINGS, type AppSettings, type EyeMood, type VisualDeck } from '../lib/schema';
 
@@ -33,9 +33,9 @@ export function HudWindow({
   const [hasKey, setHasKey] = useState(false);
 
   const [mood, setMood] = useState<EyeMood>(previewMood ?? 'idle');
-  const [topic, setTopic] = useState(previewTopic ?? 'Ready when you are');
+  const [topic, setTopic] = useState(previewTopic ?? 'Ready');
   const [caption, setCaption] = useState(
-    previewCaption ?? 'Say "Hey koko", press Ctrl+Alt+K, or type below.'
+    previewCaption ?? 'Say "Hey koko", press Ctrl+Alt+K, or just type.'
   );
   const [liveActive, setLiveActive] = useState(false);
   const [typingMode, setTypingMode] = useState(false);
@@ -43,10 +43,12 @@ export function HudWindow({
   const [busy, setBusy] = useState(false);
   const [selectionText, setSelectionText] = useState<string | null>(previewSelection ?? null);
   const [bounce, setBounce] = useState(0);
+  const [phase, setPhase] = useState<'enter' | 'open' | 'exit'>(isTauri() ? 'enter' : 'open');
+  const woken = useRef(false);
+  const exitTimer = useRef<number | null>(null);
 
   const liveClientRef = useRef<BinaryLiveClient | null>(null);
   const freeVoiceRef = useRef<FreeVoiceEngine | null>(null);
-  const wakeRef = useRef<WakeWordListener | null>(null);
   const audioLevelRef = useRef(0);
   const waveBarsRef = useRef<(HTMLSpanElement | null)[]>([null, null, null, null]);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -91,11 +93,10 @@ export function HudWindow({
     setLiveActive(false);
     updateAudioLevel(0);
     setMood('idle');
+    setTopic('Ready');
+    setCaption('Say "Hey koko", press Ctrl+Alt+K, or just type.');
     if (!isPreview) {
       void ipcInvoke('live_stop').catch(() => {});
-      if (settingsRef.current.wake_word_enabled) {
-        wakeRef.current?.resume();
-      }
     }
   }, [isPreview, updateAudioLevel]);
 
@@ -158,8 +159,6 @@ export function HudWindow({
         return;
       }
 
-      // Pause local wake-word listener while live mic owns WebAudio
-      wakeRef.current?.pause();
       stopLive();
       setBounce((b) => b + 1);
       setTypingMode(false);
@@ -232,9 +231,12 @@ export function HudWindow({
                 updateAudioLevel(0);
                 setMood('silent');
                 setTopic('Standing by');
-                setCaption(detail || 'Paused — tap mic or say "Hey koko".');
-                if (settingsRef.current.wake_word_enabled) {
-                  wakeRef.current?.resume();
+                setCaption(detail || 'Paused. Say "Hey koko" or tap the mic.');
+                if (woken.current) {
+                  woken.current = false;
+                  window.setTimeout(() => {
+                    if (!liveActiveRef.current) animateOut();
+                  }, 2200);
                 }
               }
             },
@@ -269,9 +271,6 @@ export function HudWindow({
         setMood('alert');
         setTopic('Live could not start');
         setCaption(formatError(err).slice(0, 140));
-        if (settingsRef.current.wake_word_enabled) {
-          wakeRef.current?.resume();
-        }
       }
     },
     [askPrompt, onPreviewAction, stopLive, updateAudioLevel]
@@ -316,6 +315,12 @@ export function HudWindow({
       if (!alive) return;
       if (payload.action === 'toggle_live') {
         toggleLive();
+      } else if (payload.action === 'wake') {
+        if (!liveActiveRef.current) {
+          woken.current = true;
+          playWakeChime();
+          void startLive();
+        }
       } else if (payload.action === 'start_live') {
         void startLive(payload.prompt);
       } else if (payload.action === 'stop_live') {
@@ -323,6 +328,13 @@ export function HudWindow({
       } else if (payload.action === 'ask' && payload.prompt) {
         void askPrompt(payload.prompt);
       }
+    }).then((u) => unlisteners.push(u));
+
+    void ipcListen('koko://hud-shown', () => {
+      if (!alive) return;
+      if (exitTimer.current) window.clearTimeout(exitTimer.current);
+      setPhase('enter');
+      setBounce((b) => b + 1);
     }).then((u) => unlisteners.push(u));
 
     void ipcListen<{ text?: string }>('koko://selection-quick', (payload) => {
@@ -362,24 +374,8 @@ export function HudWindow({
       unlisteners.forEach((fn) => fn());
       liveClientRef.current?.stop();
       freeVoiceRef.current?.stop();
-      wakeRef.current?.stop();
     };
   }, [askPrompt, isPreview, startLive, stopLive, toggleLive]);
-
-  // Wake-word lifecycle: active ONLY when enabled and Live is off
-  useEffect(() => {
-    if (isPreview) return;
-    if (settings.wake_word_enabled && !liveActive && WakeWordListener.isSupported()) {
-      if (!wakeRef.current) wakeRef.current = new WakeWordListener();
-      wakeRef.current.start((trailing) => {
-        if (liveActiveRef.current) return;
-        void startLive(trailing || undefined);
-      });
-      wakeRef.current.resume();
-    } else {
-      wakeRef.current?.pause();
-    }
-  }, [isPreview, liveActive, settings.wake_word_enabled, startLive]);
 
   const handleOpenLasso = () => {
     setBounce((b) => b + 1);
@@ -398,13 +394,22 @@ export function HudWindow({
     void ipcInvoke('open_settings_window');
   };
 
+  const animateOut = useCallback(() => {
+    if (isPreview) return;
+    setPhase('exit');
+    if (exitTimer.current) window.clearTimeout(exitTimer.current);
+    exitTimer.current = window.setTimeout(() => {
+      void ipcInvoke('dismiss_hud').catch(() => {});
+    }, 230);
+  }, [isPreview]);
+
   const handleDismiss = () => {
     stopLive();
     if (onPreviewAction) {
       onPreviewAction('close');
       return;
     }
-    void ipcInvoke('dismiss_hud');
+    animateOut();
   };
 
   const handleSelectionChip = (kind: 'explain' | 'summarize' | 'fix' | 'translate') => {
@@ -424,12 +429,14 @@ export function HudWindow({
       ? 'THINKING'
       : mood === 'mcp'
         ? 'ACTING'
-        : mood === 'silent'
-          ? 'STANDBY'
-          : 'EXPLAINING';
+        : mood === 'happy'
+          ? 'ANSWERING'
+          : mood === 'alert'
+            ? 'HICCUP'
+            : 'READY';
 
   return (
-    <div className="hud-root">
+    <div className="hud-root" data-phase={phase} onAnimationEnd={() => phase === 'enter' && setPhase('open')}>
       {selectionText && (
         <div className="hud-quick-strip">
           <span className="hud-quick-label">0-img</span>

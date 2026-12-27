@@ -121,18 +121,7 @@ function BrowserPreviewShowcase() {
       </nav>
 
       {view === 'onboarding' || view === 'settings' ? (
-        <div className="v4-window-frame">
-          <div className="v4-win-chrome">
-            <span className="v4-win-title">
-              <span className="v4-win-dot" />
-              koko settings
-            </span>
-            <span className="v4-win-controls" aria-hidden="true">
-              <i>—</i>
-              <i>□</i>
-              <i>×</i>
-            </span>
-          </div>
+        <div className={`v4-window-frame ${view === 'onboarding' ? 'is-wizard' : 'is-settings'}`}>
           <div className="v4-win-body">
             <SettingsWindow
               previewMode={view}

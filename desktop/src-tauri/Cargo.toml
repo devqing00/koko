@@ -49,6 +49,12 @@ futures-util = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
+  "Foundation",
+  "Foundation_Collections",
+  "Globalization",
+  "Media_SpeechRecognition",
+  "Storage",
+  "Win32_System_WinRT",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Security_Credentials",

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { KokoEyes } from '../components/KokoEyes';
 import { LiveAudioPlayer } from '../lib/liveAudio';
-import { formatError, ipcInvoke, ipcListen, isTauri } from '../lib/ipc';
+import { formatError, ipcInvoke, ipcListen, isTauri, startNativeDrag } from '../lib/ipc';
 import {
   DEFAULT_SETTINGS,
   estimateQueriesForCredit,
@@ -67,13 +67,36 @@ function ToggleSwitch({
       role="switch"
       aria-checked={checked}
       aria-label={ariaLabel}
-      className={`switch-pill ${checked ? 'is-on' : ''}`}
+      className={`kk-switch ${checked ? 'is-on' : ''}`}
       onClick={() => onChange(!checked)}
     >
-      <span className="switch-knob" />
+      <span className="kk-switch-thumb" />
     </button>
   );
 }
+
+function Tick() {
+  return (
+    <svg className="ob-tick" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3 8.5l3.2 3L13 4.5" />
+    </svg>
+  );
+}
+
+function WinControls({ onClose, onMin }: { onClose: () => void; onMin: () => void }) {
+  return (
+    <div className="win-ctl">
+      <button type="button" aria-label="Minimize" onClick={onMin}>
+        <svg width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><path d="M2 6h8" /></svg>
+      </button>
+      <button type="button" aria-label="Close" className="is-close" onClick={onClose}>
+        <svg width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" /></svg>
+      </button>
+    </div>
+  );
+}
+
+type WakeStatus = { state: string; detail: string };
 
 export function SettingsWindow({
   previewMode,
@@ -116,6 +139,28 @@ export function SettingsWindow({
   const [resetDone, setResetDone] = useState(false);
   const [memoryDone, setMemoryDone] = useState(false);
   const [bounce, setBounce] = useState(0);
+  const [dir, setDir] = useState<1 | -1>(1);
+  const [wakeStatus, setWakeStatus] = useState<WakeStatus>({ state: 'off', detail: '' });
+  const [wakeHeard, setWakeHeard] = useState(false);
+
+  const go = (n: number) => {
+    setDir(n >= step ? 1 : -1);
+    setStep(Math.max(0, Math.min(4, n)));
+    setBounce((b) => b + 1);
+  };
+  const dragStart = (e: React.PointerEvent) => {
+    if (e.button !== 0 || isPreview) return;
+    if ((e.target as HTMLElement).closest('button,input,a,label,select')) return;
+    startNativeDrag();
+  };
+  const closeWindow = () => {
+    if (isPreview) return;
+    void ipcInvoke('close_settings_window').catch(() => {});
+  };
+  const minimizeWindow = () => {
+    if (isPreview) return;
+    void ipcInvoke('minimize_settings_window').catch(() => {});
+  };
 
   // Sync external preview mode switches
   useEffect(() => {
@@ -161,6 +206,8 @@ export function SettingsWindow({
     void ipcListen<AppSettings>('koko://settings', (next) => {
       if (alive) setSettings((prev) => ({ ...prev, ...next }));
     }).then((u) => unlisteners.push(u));
+    void ipcInvoke<WakeStatus>('get_wake_status').then((st) => alive && setWakeStatus(st)).catch(() => {});
+    void ipcListen<WakeStatus>('koko://wake-status', (st) => alive && setWakeStatus(st)).then((u) => unlisteners.push(u));
     void ipcListen<TokenLedger>('koko://usage', (next) => {
       if (alive) setUsage(next);
     }).then((u) => unlisteners.push(u));
@@ -259,6 +306,29 @@ export function SettingsWindow({
     };
     micCleanupRef.current = cleanup;
     return cleanup;
+  }, [wizardMode, step, isPreview]);
+
+  // Live wake-word test on the last onboarding step (native listener, not WebView speech)
+  useEffect(() => {
+    if (!wizardMode || step !== 4 || isPreview) return;
+    let alive = true;
+    const un: (() => void)[] = [];
+    setWakeHeard(false);
+    void ipcInvoke('wake_test', { on: true }).catch(() => {});
+    void ipcInvoke<WakeStatus>('get_wake_status')
+      .then((st) => alive && setWakeStatus(st))
+      .catch(() => {});
+    void ipcListen<WakeStatus>('koko://wake-status', (st) => alive && setWakeStatus(st)).then((u) => un.push(u));
+    void ipcListen('koko://wake-heard', () => {
+      if (!alive) return;
+      setWakeHeard(true);
+      setBounce((b) => b + 1);
+    }).then((u) => un.push(u));
+    return () => {
+      alive = false;
+      un.forEach((f) => f());
+      void ipcInvoke('wake_test', { on: false }).catch(() => {});
+    };
   }, [wizardMode, step, isPreview]);
 
   const commitSettings = async (next: AppSettings) => {
@@ -368,6 +438,7 @@ export function SettingsWindow({
     }
     try {
       await ipcInvoke('complete_onboarding', { settings: finalSettings });
+      setWizardMode(false);
     } catch (err) {
       setKeyStatus({ ok: false, msg: formatError(err) });
     }
@@ -420,7 +491,9 @@ export function SettingsWindow({
     2
   );
 
-  const eyeMood: EyeMood = keyBusy || mcpBusy
+  const eyeMood: EyeMood = wakeHeard
+    ? 'happy'
+    : keyBusy || mcpBusy
     ? 'thinking'
     : previewingVoice || micActive
       ? 'listening'
@@ -438,7 +511,7 @@ export function SettingsWindow({
     );
   }
 
-  // ── Mode A: 5-Step Native Onboarding Wizard ────────────────────────────────
+  // ── Mode A: 5-Step Onboarding (paper + vermilion split, mirrors the landing page) ─────────
   if (wizardMode) {
     const canContinue =
       step === 0
@@ -446,298 +519,322 @@ export function SettingsWindow({
         : step === 1
           ? hasKey || settings.ai_backend === 'antigravity' || isPreview
           : true;
+    const STEP_LABELS = ['Your name', 'Gemini key', 'Microphone', 'Voice', 'Wake word'];
+    const wakeLive = wakeStatus.state === 'listening';
+    const wakeErr = wakeStatus.state === 'error' || wakeStatus.state === 'unsupported';
 
     return (
-      <main className="native-settings-shell onboard-shell">
-        <div className="onboard-top">
-          <KokoEyes mood={eyeMood} audioLevelRef={audioLevelRef} bounceSignal={bounce} size={44} />
-          <span className="onboard-brand">koko · setup</span>
-        </div>
-
-        <section className="onboard-body" key={step}>
-          {step === 0 && (
-            <div className="onboard-stage">
-              <h1 className="onboard-h1">What should I call you?</h1>
-              <p className="onboard-sub">
-                I live quietly in your tray, read your screen only when you ask, and answer out loud in real time.
-              </p>
-              <label className="ns-label" htmlFor="koko-name">
-                Your name
-              </label>
-              <input
-                id="koko-name"
-                type="text"
-                autoFocus
-                className="ns-input"
-                value={settings.user_name}
-                onChange={(e) => setSettings({ ...settings, user_name: e.target.value })}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') setStep(1);
-                }}
-                placeholder="e.g. Tunde, Maya, Alex"
-              />
-              {firstName && (
-                <p className="onboard-greeting">
-                  Nice to meet you, <strong>{firstName}</strong>.
-                </p>
-              )}
-            </div>
-          )}
-
-          {step === 1 && (
-            <div className="onboard-stage">
-              <h1 className="onboard-h1">Connect your Gemini key</h1>
-              <p className="onboard-sub">
-                Powers ultra-fast Live 1 voice and visual cards directly from your Google AI Studio account. Stored securely in Windows Credential Manager.
-              </p>
-
-              <ol className="onboard-steps">
-                <li>
-                  <span>1</span>
-                  <div>
-                    Open{' '}
-                    <button
-                      type="button"
-                      className="ns-link"
-                      onClick={() => handleOpenExternal(AI_STUDIO_URL)}
-                    >
-                      Google AI Studio ↗
-                    </button>{' '}
-                    and sign in.
-                  </div>
-                </li>
-                <li>
-                  <span>2</span>
-                  <div>Click <strong>Create API key</strong> and copy it.</div>
-                </li>
-                <li>
-                  <span>3</span>
-                  <div>Paste it below and press <strong>Verify &amp; Save</strong>.</div>
-                </li>
-              </ol>
-
-              <div className="ns-key-row">
-                <input
-                  type="password"
-                  className="ns-input"
-                  value={keyDraft}
-                  onChange={(e) => setKeyDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleVerifyAndSaveKey();
-                  }}
-                  placeholder={hasKey ? 'Key saved — paste to replace' : 'AIzaSy…'}
-                  aria-label="Gemini API Key"
-                />
-                <button
-                  type="button"
-                  className="ns-btn-vermilion"
-                  onClick={() => void handleVerifyAndSaveKey()}
-                  disabled={keyBusy}
-                >
-                  {keyBusy ? 'Checking…' : hasKey && !keyDraft.trim() ? 'Verified' : 'Verify & Save'}
-                </button>
-              </div>
-
-              {keyStatus && (
-                <p className={`ns-feedback ${keyStatus.ok ? 'is-ok' : 'is-err'}`}>
-                  {keyStatus.msg}
-                </p>
-              )}
-              {!keyStatus && hasKey && (
-                <p className="ns-feedback is-ok">API key stored in Windows Credential Manager.</p>
-              )}
-
-              <button
-                type="button"
-                className="ns-ghost-link"
-                onClick={() => {
-                  void commitSettings({ ...settings, ai_backend: 'antigravity' });
-                  setStep(2);
-                }}
-              >
-                Or use Antigravity CLI instead (no key needed) →
-              </button>
-            </div>
-          )}
-
-          {step === 2 && (
-            <div className="onboard-stage">
-              <h1 className="onboard-h1">Test your microphone</h1>
-              <p className="onboard-sub">
-                Say a quick sentence so we know your mic is clear. Audio streams locally off the UI thread with zero lag.
-              </p>
-
-              <div className="mic-test-card">
-                <div className="mic-test-head">
-                  <span className={`mic-dot ${micActive ? 'is-live' : ''}`} />
-                  <span>{micHeard ? 'I can hear you.' : micActive ? 'Listening for voice…' : 'Preparing microphone…'}</span>
-                </div>
-                <div className="mic-meter">
-                  <div className="mic-meter-fill" ref={micBarRef} />
-                </div>
-                <p className={`mic-status-copy ${micHeard ? 'is-ok' : ''}`}>
-                  {micError
-                    ? micError
-                    : micHeard
-                      ? 'Crystal clear — ready for real-time voice.'
-                      : 'Speak naturally. Nothing is sent or billed during this check.'}
-                </p>
-              </div>
-
-              {isPreview && !micHeard && (
-                <button
-                  type="button"
-                  className="ns-btn-outline"
-                  onClick={() => {
-                    setMicHeard(true);
-                    audioLevelRef.current = 0.7;
-                    if (micBarRef.current) micBarRef.current.style.transform = 'scaleX(0.72)';
-                    window.setTimeout(() => {
-                      audioLevelRef.current = 0;
-                      if (micBarRef.current) micBarRef.current.style.transform = 'scaleX(0.12)';
-                    }, 600);
-                  }}
-                >
-                  Simulate mic signal
-                </button>
-              )}
-            </div>
-          )}
-
-          {step === 3 && (
-            <div className="onboard-stage">
-              <h1 className="onboard-h1">Pick a voice</h1>
-              <p className="onboard-sub">
-                All six Gemini Live 1 voices support instant interruption and low-latency reply.
-              </p>
-
-              <div className="voice-grid">
-                {KOKO_VOICES.map((v) => {
-                  const selected = settings.voice_name === v.id;
-                  const playing = previewingVoice === v.id;
-                  return (
-                    <button
-                      key={v.id}
-                      type="button"
-                      className={`voice-tile ${selected ? 'is-selected' : ''}`}
-                      onClick={() => void handlePreviewVoice(v.id)}
-                    >
-                      <div className="voice-tile-top">
-                        <strong>{v.id}</strong>
-                        <span className="voice-play-dot">{playing ? '•••' : '▶'}</span>
-                      </div>
-                      <span className="voice-tone">{v.tone}</span>
-                      <span className="voice-desc">{v.desc}</span>
-                    </button>
-                  );
-                })}
-              </div>
-              {voiceNotice && <p className="ns-note">{voiceNotice}</p>}
-            </div>
-          )}
-
-          {step === 4 && (
-            <div className="onboard-stage">
-              <h1 className="onboard-h1">
-                You&apos;re all set{firstName ? `, ${firstName}` : ''}.
-              </h1>
-              <p className="onboard-sub">
-                Summon koko hands-free by voice or with a single shortcut from any Windows app.
-              </p>
-
-              <div className="shortcut-summary">
-                <div className="shortcut-line">
-                  <span>Wake phrase</span>
-                  <kbd>&ldquo;Hey koko&rdquo;</kbd>
-                </div>
-                <div className="shortcut-line">
-                  <span>Summon &amp; talk</span>
-                  <span className="kbd-group"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>K</kbd></span>
-                </div>
-                <div className="shortcut-line">
-                  <span>Circle any part of screen</span>
-                  <span className="kbd-group"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>K</kbd></span>
-                </div>
-                <div className="shortcut-line">
-                  <span>Explain highlighted text</span>
-                  <span className="kbd-group"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>E</kbd></span>
-                </div>
-                <div className="shortcut-line">
-                  <span>Quit anytime</span>
-                  <span className="kbd-group"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Q</kbd></span>
-                </div>
-              </div>
-
-              <div className="toggle-stack">
-                <div className="ns-toggle-row">
-                  <div>
-                    <strong>Wake word (&ldquo;Hey koko&rdquo;)</strong>
-                    <span>Listens locally when idle — zero billed tokens</span>
-                  </div>
-                  <ToggleSwitch
-                    checked={settings.wake_word_enabled}
-                    onChange={(v) => setSettings({ ...settings, wake_word_enabled: v })}
-                    ariaLabel="Toggle wake word"
-                  />
-                </div>
-                <div className="ns-toggle-row">
-                  <div>
-                    <strong>Start with Windows</strong>
-                    <span>Launch silently in your system tray on login</span>
-                  </div>
-                  <ToggleSwitch
-                    checked={settings.start_with_windows}
-                    onChange={(v) => setSettings({ ...settings, start_with_windows: v })}
-                    ariaLabel="Toggle start with Windows"
-                  />
-                </div>
-              </div>
-            </div>
-          )}
-        </section>
-
-        <footer className="onboard-foot">
-          <div className="progress-bars" aria-label={`Step ${step + 1} of 5`}>
-            {[0, 1, 2, 3, 4].map((idx) => (
-              <span
-                key={idx}
-                className={`p-bar ${idx === step ? 'is-active' : idx < step ? 'is-done' : ''}`}
-              />
+      <main className="ob-shell">
+        <aside className="ob-rail" onPointerDown={dragStart}>
+          <div className="ob-mark" aria-label="koko">
+            k<span>o</span>k<span>o</span>
+          </div>
+          <div className="ob-eyes">
+            <KokoEyes mood={eyeMood} audioLevelRef={audioLevelRef} bounceSignal={bounce} size={104} />
+          </div>
+          <div className="ob-numeral" key={step} data-dir={dir}>
+            <b>0{step + 1}</b>
+            <i>/05</i>
+          </div>
+          <div className="ob-label" key={`l${step}`}>
+            {STEP_LABELS[step]}
+          </div>
+          <ol className="ob-trail" aria-hidden="true">
+            {STEP_LABELS.map((l, i) => (
+              <li key={l} className={i === step ? 'is-now' : i < step ? 'is-done' : ''}>
+                <span />
+                {l}
+              </li>
             ))}
-          </div>
-          <div className="onboard-actions">
-            {step > 0 && (
-              <button
-                type="button"
-                className="ns-btn-ghost"
-                onClick={() => setStep((s) => Math.max(0, s - 1))}
-              >
-                Back
-              </button>
+          </ol>
+        </aside>
+
+        <section className="ob-main">
+          <header className="ob-bar" onPointerDown={dragStart}>
+            <span className="ob-bar-title">Setup</span>
+            <WinControls onClose={closeWindow} onMin={minimizeWindow} />
+          </header>
+
+          <div className="ob-body" key={step} data-dir={dir}>
+            {step === 0 && (
+              <div className="ob-stage">
+                <h1 className="ob-h1">
+                  Hi. What should<br />I call you?
+                </h1>
+                <p className="ob-sub">
+                  I live in your tray, look at your screen only when you ask, and talk back in real time.
+                </p>
+                <label className="ob-field">
+                  <span>Your name</span>
+                  <input
+                    id="koko-name"
+                    type="text"
+                    autoFocus
+                    value={settings.user_name}
+                    onChange={(e) => setSettings({ ...settings, user_name: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        void commitSettings({ ...settings, user_name: settings.user_name.trim() });
+                        go(1);
+                      }
+                    }}
+                    placeholder="Tunde, Maya, Alex…"
+                  />
+                  <em />
+                </label>
+                <p className={`ob-hello ${firstName ? 'is-in' : ''}`}>
+                  Nice to meet you{firstName ? <>, <strong>{firstName}</strong></> : ''}.
+                </p>
+              </div>
             )}
-            {step < 4 ? (
-              <button
-                type="button"
-                className="ns-btn-primary"
-                disabled={!canContinue}
-                onClick={() => {
-                  if (step === 0) void commitSettings({ ...settings, user_name: settings.user_name.trim() });
-                  setStep((s) => Math.min(4, s + 1));
-                }}
-              >
-                {step === 2 && !micHeard ? 'Continue' : 'Next'}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="ns-btn-vermilion"
-                onClick={() => void handleFinishOnboarding()}
-              >
-                Start using koko
-              </button>
+
+            {step === 1 && (
+              <div className="ob-stage">
+                <h1 className="ob-h1">Plug in<br />your Gemini key.</h1>
+                <p className="ob-sub">
+                  It stays in Windows Credential Manager, on this PC only. You pay Google directly, at your own rate.
+                </p>
+                <ol className="ob-how">
+                  <li>
+                    <span>1</span>
+                    <p>
+                      Open{' '}
+                      <button type="button" className="ob-link" onClick={() => handleOpenExternal(AI_STUDIO_URL)}>
+                        Google AI Studio ↗
+                      </button>
+                    </p>
+                  </li>
+                  <li>
+                    <span>2</span>
+                    <p>Press <strong>Create API key</strong>, then copy it.</p>
+                  </li>
+                  <li>
+                    <span>3</span>
+                    <p>Paste it here.</p>
+                  </li>
+                </ol>
+                <div className="ob-keyrow">
+                  <label className="ob-field is-grow">
+                    <span>API key</span>
+                    <input
+                      type="password"
+                      value={keyDraft}
+                      onChange={(e) => setKeyDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleVerifyAndSaveKey();
+                      }}
+                      placeholder={hasKey ? 'Saved. Paste to replace' : 'AIzaSy…'}
+                      aria-label="Gemini API Key"
+                    />
+                    <em />
+                  </label>
+                  <button
+                    type="button"
+                    className={`ob-btn is-ink ${keyBusy ? 'is-busy' : ''}`}
+                    onClick={() => void handleVerifyAndSaveKey()}
+                    disabled={keyBusy}
+                  >
+                    {keyBusy ? 'Checking' : hasKey && !keyDraft.trim() ? 'Verified' : 'Verify'}
+                  </button>
+                </div>
+                {keyStatus ? (
+                  <p className={`ob-note ${keyStatus.ok ? 'is-ok' : 'is-err'}`}>
+                    {keyStatus.ok && <Tick />}
+                    {keyStatus.msg}
+                  </p>
+                ) : hasKey ? (
+                  <p className="ob-note is-ok">
+                    <Tick />
+                    Key saved securely.
+                  </p>
+                ) : null}
+                <button
+                  type="button"
+                  className="ob-link is-quiet"
+                  onClick={() => {
+                    void commitSettings({ ...settings, ai_backend: 'antigravity' });
+                    go(2);
+                  }}
+                >
+                  No key? Use the Antigravity CLI instead →
+                </button>
+              </div>
+            )}
+
+            {step === 2 && (
+              <div className="ob-stage">
+                <h1 className="ob-h1">Say something.</h1>
+                <p className="ob-sub">
+                  A quick mic check. Nothing is recorded, sent or billed while you do this.
+                </p>
+                <div className={`ob-mic ${micHeard ? 'is-heard' : ''} ${micActive ? 'is-on' : ''}`}>
+                  <div className="ob-mic-head">
+                    <span className="ob-pulse" />
+                    <strong>
+                      {micHeard ? 'Loud and clear.' : micActive ? 'Listening…' : 'Opening microphone…'}
+                    </strong>
+                  </div>
+                  <div className="ob-meter">
+                    <div className="ob-meter-fill" ref={micBarRef} />
+                  </div>
+                  <p>
+                    {micError
+                      ? micError
+                      : micHeard
+                        ? 'Your mic works. Voice will feel instant.'
+                        : 'Speak in your normal voice.'}
+                  </p>
+                </div>
+                {isPreview && !micHeard && (
+                  <button
+                    type="button"
+                    className="ob-btn is-line"
+                    onClick={() => {
+                      setMicHeard(true);
+                      audioLevelRef.current = 0.7;
+                      if (micBarRef.current) micBarRef.current.style.transform = 'scaleX(0.72)';
+                    }}
+                  >
+                    Simulate mic signal
+                  </button>
+                )}
+              </div>
+            )}
+
+            {step === 3 && (
+              <div className="ob-stage">
+                <h1 className="ob-h1">Pick a voice.</h1>
+                <p className="ob-sub">Tap one to hear it. You can change it any time in Settings.</p>
+                <div className="ob-voices">
+                  {KOKO_VOICES.map((v) => {
+                    const selected = settings.voice_name === v.id;
+                    const playing = previewingVoice === v.id;
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        className={`ob-voice ${selected ? 'is-on' : ''} ${playing ? 'is-playing' : ''}`}
+                        onClick={() => void handlePreviewVoice(v.id)}
+                      >
+                        <span className="ob-voice-top">
+                          <strong>{v.id}</strong>
+                          <span className="ob-eq" aria-hidden="true">
+                            <i /><i /><i />
+                          </span>
+                        </span>
+                        <span className="ob-voice-tone">{v.tone}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {voiceNotice && <p className="ob-note">{voiceNotice}</p>}
+              </div>
+            )}
+
+            {step === 4 && (
+              <div className="ob-stage">
+                <h1 className="ob-h1">
+                  Try it{firstName ? `, ${firstName}` : ''}.<br />
+                  Say “Hey koko”.
+                </h1>
+                <div
+                  className={`ob-wake ${wakeHeard ? 'is-heard' : wakeErr ? 'is-err' : wakeLive ? 'is-live' : ''}`}
+                  role="status"
+                >
+                  <span className="ob-wake-orb" />
+                  <div>
+                    <strong>
+                      {wakeHeard
+                        ? 'I heard you.'
+                        : wakeErr
+                          ? 'Wake word is not available'
+                          : wakeLive || isPreview
+                            ? 'Listening for “Hey koko”…'
+                            : 'Starting the listener…'}
+                    </strong>
+                    <p>
+                      {wakeHeard
+                        ? 'That is all it takes. I will wake up like that anywhere in Windows.'
+                        : wakeErr
+                          ? wakeStatus.detail || 'Use Ctrl+Alt+K instead.'
+                          : 'Runs on your PC. Nothing is sent anywhere until you actually talk to me.'}
+                    </p>
+                  </div>
+                  {isPreview && !wakeHeard && (
+                    <button type="button" className="ob-btn is-line is-small" onClick={() => setWakeHeard(true)}>
+                      Simulate
+                    </button>
+                  )}
+                </div>
+
+                <div className="ob-toggles">
+                  <div className="ob-toggle">
+                    <div>
+                      <strong>Always listen for “Hey koko”</strong>
+                      <span>On-device. Zero tokens until you speak to me.</span>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.wake_word_enabled}
+                      onChange={(v) => setSettings({ ...settings, wake_word_enabled: v })}
+                      ariaLabel="Toggle wake word"
+                    />
+                  </div>
+                  <div className="ob-toggle">
+                    <div>
+                      <strong>Start with Windows</strong>
+                      <span>Wait silently in the tray after you sign in.</span>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.start_with_windows}
+                      onChange={(v) => setSettings({ ...settings, start_with_windows: v })}
+                      ariaLabel="Toggle start with Windows"
+                    />
+                  </div>
+                </div>
+
+                <div className="ob-keys">
+                  <span><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>K</kbd> talk</span>
+                  <span><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>K</kbd> circle</span>
+                  <span><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>E</kbd> explain text</span>
+                  <span><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Q</kbd> quit</span>
+                </div>
+              </div>
             )}
           </div>
-        </footer>
+
+          <footer className="ob-foot">
+            <div className="ob-progress" aria-label={`Step ${step + 1} of 5`}>
+              {[0, 1, 2, 3, 4].map((idx) => (
+                <span key={idx} className={idx === step ? 'is-now' : idx < step ? 'is-done' : ''} />
+              ))}
+            </div>
+            <div className="ob-actions">
+              {step > 0 && (
+                <button type="button" className="ob-btn is-text" onClick={() => go(step - 1)}>
+                  Back
+                </button>
+              )}
+              {step < 4 ? (
+                <button
+                  type="button"
+                  className="ob-btn is-ink"
+                  disabled={!canContinue}
+                  onClick={() => {
+                    if (step === 0) void commitSettings({ ...settings, user_name: settings.user_name.trim() });
+                    go(step + 1);
+                  }}
+                >
+                  {step === 2 && !micHeard ? 'Skip' : 'Continue'}
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 8h10M9 4l4 4-4 4" /></svg>
+                </button>
+              ) : (
+                <button type="button" className="ob-btn is-fire" onClick={() => void handleFinishOnboarding()}>
+                  Finish setup
+                </button>
+              )}
+            </div>
+          </footer>
+        </section>
       </main>
     );
   }
@@ -745,7 +842,7 @@ export function SettingsWindow({
   // ── Mode B: Full Native Settings Window ────────────────────────────────────
   return (
     <main className="native-settings-shell">
-      <header className="ns-header">
+      <header className="ns-header" onPointerDown={dragStart}>
         <div className="ns-header-left">
           <KokoEyes mood={eyeMood} audioLevelRef={audioLevelRef} bounceSignal={bounce} size={36} />
           <div>
@@ -775,6 +872,7 @@ export function SettingsWindow({
             Power &amp; MCP
           </button>
         </div>
+        <WinControls onClose={closeWindow} onMin={minimizeWindow} />
       </header>
 
       <div className="ns-scroll">
@@ -861,7 +959,13 @@ export function SettingsWindow({
               <div className="ns-toggle-row">
                 <div>
                   <strong>Wake word (&ldquo;Hey koko&rdquo;)</strong>
-                  <span>Summon hands-free when idle</span>
+                  <span className={wakeStatus.state === 'error' ? 'warn-txt' : ''}>
+                    {wakeStatus.state === 'listening'
+                      ? 'Listening on this PC right now'
+                      : wakeStatus.state === 'error' || wakeStatus.state === 'unsupported'
+                        ? wakeStatus.detail
+                        : 'Summon hands-free, fully on-device'}
+                  </span>
                 </div>
                 <ToggleSwitch
                   checked={settings.wake_word_enabled}

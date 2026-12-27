@@ -241,7 +241,11 @@ async fn connect_google_live(
     let ws_url = format!("{LIVE_WS_BASE}?key={api_key}");
     let mut last_err = String::new();
 
-    for model in [PRIMARY_LIVE_MODEL, FALLBACK_LIVE_MODEL] {
+    // Two passes: preview Live models often answer 503 once and succeed a moment later.
+    for model in [PRIMARY_LIVE_MODEL, FALLBACK_LIVE_MODEL, PRIMARY_LIVE_MODEL, FALLBACK_LIVE_MODEL] {
+        if !last_err.is_empty() {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
         match tokio::time::timeout(Duration::from_secs(8), connect_async(&ws_url)).await {
             Ok(Ok((ws_stream, _))) => {
                 let (mut g_sink, mut g_stream) = ws_stream.split();

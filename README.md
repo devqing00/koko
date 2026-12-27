@@ -3,7 +3,7 @@
 **koko** is a native Windows transparent desktop overlay (`Tauri v2` + `Rust` + `React/Canvas`) that watches your screen, draws live spatial annotations directly over open apps, responds with crisp interactive visual cards, speaks over **Gemini Live 1** or your **Antigravity CLI quota** (`agy`), and exposes a lean 9-tool **MCP server** for Antigravity and Claude.
 
 - **Landing Page Repository:** https://github.com/devqing00/koko-landing
-- **Prebuilt Windows Package:** [`koko-windows-x64.zip`](./koko-windows-x64.zip) (`koko.exe` + `WebView2Loader.dll` + standalone `koko-mcp.mjs` + `README.txt`)
+- **Windows installer:** [`koko-setup.exe`](./koko-setup.exe), a real per-user installer (Start Menu, optional desktop icon and autostart, uninstaller, WebView2 check). Run it, then finish the 5-step setup. koko then waits silently in the tray until you say "Hey koko" or press Ctrl+Alt+K.
 
 ## Highlights (v3)
 
@@ -32,7 +32,7 @@
 │   ├── src/                # Zero-lag KokoEyes, VisualStage, ScreenAnnotations, QuickSelectionBar
 │   └── src-tauri/          # Win32 cursor/input/capture, Gemini Live 1, warm agy daemon, HTTP bridge
 ├── mcp/                    # Lean 9-tool TypeScript stdio MCP server for Antigravity / Claude
-└── koko-windows-x64.zip    # Ready-to-run Windows x64 bundle (extract all files into one folder)
+└── koko-setup.exe          # Windows installer
 ```
 
 ## Development & Tests

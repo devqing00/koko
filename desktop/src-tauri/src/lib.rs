@@ -7,6 +7,7 @@ pub mod live;
 pub mod memory;
 pub mod state;
 pub mod system_ctl;
+pub mod wake;
 
 #[cfg(feature = "desktop")]
 pub mod desktop {
@@ -19,8 +20,9 @@ pub mod desktop {
     use crate::memory;
     use crate::state::{now_epoch_ms, AppSettings, AppState, HitRect, LastCapture, TokenLedger, BRIDGE_PORT};
     use crate::system_ctl::{self, InputAction};
+    use crate::wake;
     use serde_json::{json, Value};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tauri::image::Image;
     use tauri::menu::{Menu, MenuItem};
@@ -32,6 +34,13 @@ pub mod desktop {
         State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
     };
     use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
+
+    static WAKE_TEST: AtomicBool = AtomicBool::new(false);
+    static WAKE_ON: AtomicBool = AtomicBool::new(false);
+    const WIZARD_W: f64 = 840.0;
+    const WIZARD_H: f64 = 560.0;
+    const SETTINGS_W: f64 = 496.0;
+    const SETTINGS_H: f64 = 660.0;
 
     const HUD_W: f64 = 480.0;
     const HUD_H: f64 = 148.0;
@@ -57,8 +66,19 @@ pub mod desktop {
         (0.0, 0.0, 1280.0, 760.0, 1.0)
     }
 
+    fn settings_dims(app: &AppHandle) -> (f64, f64) {
+        let done = app
+            .try_state::<Arc<AppState>>()
+            .and_then(|s| s.settings.lock().ok().map(|g| g.onboarding_complete))
+            .unwrap_or(false);
+        if done { (SETTINGS_W, SETTINGS_H) } else { (WIZARD_W, WIZARD_H) }
+    }
+
     fn ensure_settings_window(app: &AppHandle) -> Option<WebviewWindow> {
+        let (sw, sh) = settings_dims(app);
         if let Some(win) = app.get_webview_window("settings") {
+            let _ = win.set_size(LogicalSize::new(sw, sh));
+            let _ = win.center();
             let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
@@ -70,11 +90,12 @@ pub mod desktop {
             WebviewUrl::App("index.html#settings".into()),
         )
         .title("koko settings")
-        .inner_size(496.0, 660.0)
+        .inner_size(sw, sh)
         .resizable(false)
         .maximizable(false)
         .transparent(false)
-        .decorations(true)
+        .decorations(false)
+        .shadow(true)
         .center()
         .visible(true)
         .focused(true)
@@ -111,8 +132,12 @@ pub mod desktop {
     fn ensure_hud_window(app: &AppHandle, show_now: bool, focus: bool) -> Option<WebviewWindow> {
         if let Some(win) = app.get_webview_window("hud") {
             if show_now {
+                let was_visible = win.is_visible().unwrap_or(false);
                 position_hud_bottom_center(app, &win);
                 let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
+                if !was_visible {
+                    let _ = win.emit("koko://hud-shown", json!({}));
+                }
                 let _ = win.show();
                 if focus {
                     let _ = win.set_focus();
@@ -351,6 +376,76 @@ pub mod desktop {
         }
     }
 
+    fn emit_wake_status(app: &AppHandle, st: &wake::WakeStatus) {
+        let _ = app.emit("koko://wake-status", st);
+    }
+
+    /// Starts/stops the native wake-word listener so it matches current settings.
+    fn apply_wake(app: &AppHandle) {
+        let Some(state) = app.try_state::<Arc<AppState>>() else { return };
+        let (enabled, done) = state
+            .settings
+            .lock()
+            .map(|s| (s.wake_word_enabled, s.onboarding_complete))
+            .unwrap_or((false, false));
+        let desired = WAKE_TEST.load(Ordering::SeqCst) || (enabled && done);
+        let running = WAKE_ON.load(Ordering::SeqCst);
+        if desired == running {
+            return;
+        }
+        WAKE_ON.store(desired, Ordering::SeqCst);
+        let status_app = app.clone();
+        let status_cb: Arc<dyn Fn(&wake::WakeStatus) + Send + Sync> =
+            Arc::new(move |st| emit_wake_status(&status_app, st));
+        if !desired {
+            wake::shutdown(&*status_cb);
+            return;
+        }
+        let a = app.clone();
+        let heard: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text: String| {
+            let _ = a.emit("koko://wake-heard", json!({ "text": text }));
+            let Some(st) = a.try_state::<Arc<AppState>>() else { return };
+            let done = st.settings.lock().map(|g| g.onboarding_complete).unwrap_or(false);
+            let live_on = st.live_tx.lock().map(|g| g.is_some()).unwrap_or(false);
+            if done && !live_on && !WAKE_TEST.load(Ordering::SeqCst) {
+                summon_hud_and_cmd(&a, Some("wake"), true);
+            }
+        });
+        wake::start(heard, status_cb);
+    }
+
+    #[tauri::command]
+    fn minimize_settings_window(app: AppHandle) {
+        if let Some(w) = app.get_webview_window("settings") {
+            let _ = w.minimize();
+        }
+    }
+
+    /// Closing setup before it is finished quits koko (nothing useful runs yet); closing Settings
+    /// afterwards just tucks the window away.
+    #[tauri::command]
+    fn close_settings_window(app: AppHandle, state: State<'_, Arc<AppState>>) {
+        let done = state.settings.lock().map(|g| g.onboarding_complete).unwrap_or(false);
+        if done {
+            if let Some(w) = app.get_webview_window("settings") {
+                let _ = w.hide();
+            }
+        } else {
+            shutdown_all_and_exit(&app, state.inner().clone());
+        }
+    }
+
+    #[tauri::command]
+    fn get_wake_status() -> wake::WakeStatus {
+        wake::status()
+    }
+
+    #[tauri::command]
+    fn wake_test(app: AppHandle, on: bool) {
+        WAKE_TEST.store(on, Ordering::SeqCst);
+        apply_wake(&app);
+    }
+
     fn trigger_selection_quick(app: AppHandle) {
         std::thread::spawn(move || {
             // Wait ~80ms so user finishes releasing Shift+E before Ctrl+C
@@ -409,6 +504,7 @@ pub mod desktop {
             *guard = settings.clone();
         }
         let _ = app.emit("koko://settings", settings);
+        apply_wake(&app);
         Ok(())
     }
 
@@ -433,10 +529,12 @@ pub mod desktop {
             *guard = settings.clone();
         }
         let _ = app.emit("koko://settings", settings);
+        WAKE_TEST.store(false, Ordering::SeqCst);
+        apply_wake(&app);
         if let Some(sw) = app.get_webview_window("settings") {
             let _ = sw.hide();
         }
-        summon_hud_and_cmd(&app, None, true);
+        // Silent by design: koko lives in the tray until you say "Hey koko" or press Ctrl+Alt+K.
         Ok(())
     }
 
@@ -988,18 +1086,22 @@ pub mod desktop {
                     });
                 }
 
-                let started_minimized = std::env::args().any(|a| a == "--minimized");
+                // Always start silent: the HUD window exists (so it can appear instantly) but stays hidden.
                 if !onboarding_done {
                     ensure_settings_window(&handle);
-                } else {
-                    ensure_hud_window(&handle, !started_minimized, false);
                 }
+                ensure_hud_window(&handle, false, false);
+                apply_wake(&handle);
 
                 Ok(())
             })
             .invoke_handler(tauri::generate_handler![
                 get_settings,
                 save_settings,
+                get_wake_status,
+                minimize_settings_window,
+                close_settings_window,
+                wake_test,
                 complete_onboarding,
                 save_api_key,
                 has_api_key,
