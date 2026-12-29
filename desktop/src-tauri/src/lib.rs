@@ -9,6 +9,7 @@ pub mod memory;
 pub mod state;
 pub mod system_ctl;
 pub mod wake;
+pub mod webview2_loader;
 
 #[cfg(feature = "desktop")]
 pub mod desktop {

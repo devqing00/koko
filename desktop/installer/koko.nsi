@@ -9,7 +9,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !define APP_NAME "koko"
-!define APP_VERSION "2.3.0"
+!define APP_VERSION "2.3.1"
 !define APP_PUBLISHER "koko"
 !define APP_EXE "koko.exe"
 !define DIST_DIR "/home/antigravity/koko/dist-windows"
@@ -61,9 +61,10 @@ Section "koko (required)" SecMain
 
   ; Stop any running instance cleanly so files can be overwritten
   nsExec::ExecToLog 'taskkill /F /IM koko.exe'
-  Sleep 250
+  Sleep 600
 
   SetOutPath "$INSTDIR"
+  SetOverwrite on
 
   File "${DIST_DIR}\koko.exe"
   File "${DIST_DIR}\WebView2Loader.dll"
