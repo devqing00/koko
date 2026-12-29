@@ -119,6 +119,10 @@ pub struct AppSettings {
     pub shortcut: String,
     #[serde(default = "default_credit_pool")]
     pub credit_pool_usd: f64,
+    #[serde(default)]
+    pub mic_device: String, // "" = system default microphone
+    #[serde(default = "default_wake_sensitivity")]
+    pub wake_sensitivity: String, // "sensitive" | "balanced" | "strict"
 }
 
 fn default_backend() -> String { "auto".into() }
@@ -128,6 +132,7 @@ fn default_budget() -> f64 { 1.00 }
 fn default_true() -> bool { true }
 fn default_shortcut() -> String { "Ctrl+Alt+K".into() }
 fn default_credit_pool() -> f64 { 80.0 }
+fn default_wake_sensitivity() -> String { "balanced".into() }
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -147,6 +152,8 @@ impl Default for AppSettings {
             allow_agent_actions: true,
             shortcut: default_shortcut(),
             credit_pool_usd: default_credit_pool(),
+            mic_device: String::new(),
+            wake_sensitivity: default_wake_sensitivity(),
         }
     }
 }
@@ -399,6 +406,7 @@ pub struct AppState {
     pub clickthrough_pause_until_ms: AtomicU64,
     pub live_tx: Mutex<Option<UnboundedSender<crate::live::LiveClientMsg>>>,
     pub agy_daemon: tokio::sync::Mutex<Option<crate::agy::AgyDaemon>>,
+    pub card_heights: Mutex<[f64; 3]>,
 }
 
 impl AppState {
@@ -419,6 +427,7 @@ impl AppState {
             clickthrough_pause_until_ms: AtomicU64::new(0),
             live_tx: Mutex::new(None),
             agy_daemon: tokio::sync::Mutex::new(None),
+            card_heights: Mutex::new([220.0; 3]),
         })
     }
 

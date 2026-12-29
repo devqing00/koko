@@ -1,4 +1,4 @@
-; koko v2.1.0 — Modern Windows User-Level Installer (NSIS Unicode / LZMA)
+; koko v2.2.0 — Modern Windows User-Level Installer (NSIS Unicode / LZMA)
 ; Built cross-platform on Linux with makensis v3.09
 
 Unicode true
@@ -9,7 +9,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !define APP_NAME "koko"
-!define APP_VERSION "2.1.0"
+!define APP_VERSION "2.2.0"
 !define APP_PUBLISHER "koko"
 !define APP_EXE "koko.exe"
 !define DIST_DIR "/home/antigravity/koko/dist-windows"
@@ -34,11 +34,12 @@ BrandingText "koko — Windows Screen Companion"
 !define MUI_HEADERIMAGE_BITMAP "/home/antigravity/koko/desktop/installer/header.bmp"
 !define MUI_HEADERIMAGE_RIGHT
 !define MUI_WELCOMEPAGE_TITLE "Install koko"
-!define MUI_WELCOMEPAGE_TEXT "koko is a tiny companion that lives in your tray. Say $\"Hey koko$\" and it talks to you about whatever is on your screen, in real time.$\r$\n$\r$\nThis will install koko for your account only. No administrator rights needed.$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "koko is a tiny companion that lives in your tray. Say $\"Hey koko$\" and it talks to you about whatever is on your screen, in real time.$\r$\n$\r$\nIncludes the offline neural wake-word model so Hey koko works out of the box with no extra download.$\r$\n$\r$\nThis installs for your account only. No administrator rights needed."
 !define MUI_COMPONENTSPAGE_SMALLDESC
 !define MUI_FINISHPAGE_TITLE "koko is installed"
-!define MUI_FINISHPAGE_TEXT "Launch koko to finish a one-minute setup: your name, your Gemini key, a mic check and a voice.$\r$\n$\r$\nAfter setup koko waits silently in the tray:$\r$\n   Say $\"Hey koko$\"  or  press Ctrl+Alt+K"
+!define MUI_FINISHPAGE_TEXT "Launch koko to review your setup (name, Gemini key, mic check, voice, and offline wake word).$\r$\n$\r$\nAfter setup koko waits silently in the tray:$\r$\n   Say $\"Hey koko$\"  or  press Ctrl+Alt+K$\r$\n   Say $\"Stop koko$\" while speaking to dismiss"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN_PARAMETERS "--from-installer"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch koko now"
 
 ; Installer pages
@@ -69,16 +70,25 @@ Section "koko (required)" SecMain
   File "${DIST_DIR}\koko-mcp.mjs"
   File "${DIST_DIR}\README.txt"
 
-  ; Windows 10 may lack the WebView2 runtime koko draws with: fetch the small Microsoft bootstrapper
+  ; Bundle offline Zipformer neural wake-word model (Apache-2.0, zero extra download)
+  SetOutPath "$INSTDIR\models\kws"
+  File /r "${DIST_DIR}\models\kws\*.*"
+  SetOutPath "$INSTDIR"
+
+  ; Windows 10 may lack the WebView2 runtime koko draws with: fetch Microsoft bootstrapper over HTTPS
   ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
   ${If} $0 == ""
     ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
   ${EndIf}
   ${If} $0 == ""
     DetailPrint "Installing Microsoft WebView2 runtime (one time)…"
-    NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+    nsExec::ExecToLog 'curl.exe -fsSL -o "$TEMP\MicrosoftEdgeWebview2Setup.exe" "https://go.microsoft.com/fwlink/p/?LinkId=2124703"'
     Pop $1
-    ${If} $1 == "success"
+    ${If} $1 != 0
+      nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest -UseBasicParsing -Uri ''https://go.microsoft.com/fwlink/p/?LinkId=2124703'' -OutFile ''$TEMP\MicrosoftEdgeWebview2Setup.exe''"'
+      Pop $1
+    ${EndIf}
+    ${If} $1 == 0
       ExecWait '"$TEMP\MicrosoftEdgeWebview2Setup.exe" /silent /install'
       Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
     ${Else}
@@ -114,7 +124,7 @@ Section "Start koko when I sign in" SecAutostart
   WriteRegStr HKCU "${RUN_KEY}" "koko" '"$INSTDIR\${APP_EXE}" --minimized'
 SectionEnd
 
-LangString DESC_Main ${LANG_ENGLISH} "koko, the tray companion, plus the Antigravity MCP bridge."
+LangString DESC_Main ${LANG_ENGLISH} "koko, the tray companion, offline Zipformer wake model, and Antigravity MCP bridge."
 LangString DESC_Desktop ${LANG_ENGLISH} "Put a koko icon on your desktop."
 LangString DESC_Auto ${LANG_ENGLISH} "Wait silently in the tray after sign-in, so Hey koko always works."
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -136,6 +146,11 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\koko\koko.lnk"
   Delete "$SMPROGRAMS\koko\Uninstall koko.lnk"
   RMDir "$SMPROGRAMS\koko"
+
+  ; Remove bundled offline KWS model
+  Delete "$INSTDIR\models\kws\*.*"
+  RMDir "$INSTDIR\models\kws"
+  RMDir "$INSTDIR\models"
 
   ; Remove installed files
   Delete "$INSTDIR\koko.exe"

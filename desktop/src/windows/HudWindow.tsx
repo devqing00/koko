@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { KokoEyes } from '../components/KokoEyes';
 import { BinaryLiveClient, FreeVoiceEngine, playWakeChime } from '../lib/liveAudio';
 import { formatError, ipcInvoke, ipcListen, isTauri, startNativeDrag } from '../lib/ipc';
@@ -9,23 +9,35 @@ export interface HudWindowProps {
   previewTopic?: string;
   previewMood?: EyeMood;
   previewSelection?: string | null;
+  previewGazeRef?: MutableRefObject<{ x: number; y: number } | null>;
   onPreviewAction?: (action: 'live' | 'lasso' | 'settings' | 'close' | 'ask', value?: string) => void;
 }
 
 interface AskResponse {
   deck: VisualDeck;
-  tokens_in: number;
-  tokens_out: number;
+  model_used: string;
+  cached: boolean;
+  input_tokens: number;
+  output_tokens: number;
   cost_usd: number;
-  model: string;
-  cache_hit: boolean;
 }
+
+const DEFAULT_CAPTION = 'Say "Hey koko", press Ctrl+Alt+K, or just type.';
+
+const QUICK_PROMPTS = [
+  { label: "What's on screen?", prompt: "What's on my screen right now? Summarize the key point clearly." },
+  { label: 'Spot bugs', prompt: 'Spot any bugs, errors, or traps visible on my screen.' },
+  { label: 'Summarize', prompt: 'Summarize what is currently on screen in 2 crisp bullets.' },
+  { label: 'Check math', prompt: 'Verify the math, numbers, or costs visible on my screen.' },
+  { label: 'Point it out', prompt: 'Annotate and point out the most important item on my screen.' },
+] as const;
 
 export function HudWindow({
   previewCaption,
   previewTopic,
   previewMood,
   previewSelection,
+  previewGazeRef,
   onPreviewAction,
 }: HudWindowProps) {
   const isPreview = !isTauri() || Boolean(onPreviewAction);
@@ -34,10 +46,10 @@ export function HudWindow({
 
   const [mood, setMood] = useState<EyeMood>(previewMood ?? 'idle');
   const [topic, setTopic] = useState(previewTopic ?? 'Ready');
-  const [caption, setCaption] = useState(
-    previewCaption ?? 'Say "Hey koko", press Ctrl+Alt+K, or just type.'
-  );
+  const [caption, setCaption] = useState(previewCaption ?? DEFAULT_CAPTION);
+  const [isInterim, setIsInterim] = useState(false);
   const [liveActive, setLiveActive] = useState(false);
+  const [muted, setMuted] = useState(false);
   const [typingMode, setTypingMode] = useState(false);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
@@ -50,6 +62,8 @@ export function HudWindow({
   const liveClientRef = useRef<BinaryLiveClient | null>(null);
   const freeVoiceRef = useRef<FreeVoiceEngine | null>(null);
   const audioLevelRef = useRef(0);
+  const localGazeRef = useRef<{ x: number; y: number } | null>(null);
+  const activeGazeRef = previewGazeRef ?? localGazeRef;
   const waveBarsRef = useRef<(HTMLSpanElement | null)[]>([null, null, null, null]);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const settingsRef = useRef(settings);
@@ -67,7 +81,10 @@ export function HudWindow({
     if (previewTopic !== undefined) setTopic(previewTopic);
   }, [previewTopic]);
   useEffect(() => {
-    if (previewCaption !== undefined) setCaption(previewCaption);
+    if (previewCaption !== undefined) {
+      setCaption(previewCaption);
+      setIsInterim(false);
+    }
   }, [previewCaption]);
   useEffect(() => {
     if (previewSelection !== undefined) setSelectionText(previewSelection);
@@ -85,20 +102,41 @@ export function HudWindow({
     }
   }, []);
 
+  const animateOut = useCallback(() => {
+    if (isPreview) return;
+    setPhase('exit');
+    if (exitTimer.current) window.clearTimeout(exitTimer.current);
+    exitTimer.current = window.setTimeout(() => {
+      void ipcInvoke('dismiss_hud').catch(() => {});
+    }, 230);
+  }, [isPreview]);
+
   const stopLive = useCallback(() => {
     liveClientRef.current?.stop();
     liveClientRef.current = null;
     freeVoiceRef.current?.stop();
     freeVoiceRef.current = null;
     setLiveActive(false);
+    setMuted(false);
+    setIsInterim(false);
     updateAudioLevel(0);
     setMood('idle');
     setTopic('Ready');
-    setCaption('Say "Hey koko", press Ctrl+Alt+K, or just type.');
+    setCaption(DEFAULT_CAPTION);
     if (!isPreview) {
       void ipcInvoke('live_stop').catch(() => {});
     }
   }, [isPreview, updateAudioLevel]);
+
+  const toggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const next = !prev;
+      liveClientRef.current?.setMuted(next);
+      freeVoiceRef.current?.setMuted(next);
+      if (next) updateAudioLevel(0);
+      return next;
+    });
+  }, [updateAudioLevel]);
 
   const askPrompt = useCallback(
     async (prompt: string, skipCapture = false, overrideLabel?: string) => {
@@ -106,6 +144,7 @@ export function HudWindow({
       if (!trimmed) return;
       setBounce((b) => b + 1);
       setSelectionText(null);
+      setIsInterim(false);
 
       if (onPreviewAction) {
         onPreviewAction('ask', trimmed);
@@ -156,6 +195,7 @@ export function HudWindow({
       if (onPreviewAction) {
         onPreviewAction('live', initialPrompt);
         setLiveActive((v) => !v);
+        setMuted(false);
         return;
       }
 
@@ -163,6 +203,8 @@ export function HudWindow({
       setBounce((b) => b + 1);
       setTypingMode(false);
       setSelectionText(null);
+      setMuted(false);
+      setIsInterim(false);
 
       const useFreeAgy =
         settingsRef.current.ai_backend === 'antigravity' ||
@@ -176,13 +218,16 @@ export function HudWindow({
             setMood('listening');
             setTopic('Listening…');
             setCaption(interim);
+            setIsInterim(true);
           },
           (finalText) => {
+            setIsInterim(false);
             setCaption(finalText);
             void askPrompt(finalText, false, 'Thinking…');
           },
           updateAudioLevel,
           (msg) => {
+            setIsInterim(false);
             setTopic('Voice unavailable');
             setCaption(msg);
             setMood('alert');
@@ -215,6 +260,7 @@ export function HudWindow({
               if (state === 'ready' || state === 'connected' || state === 'listening') {
                 setMood('listening');
                 setTopic('Listening');
+                setIsInterim(false);
                 setCaption(detail || 'Speak or press the square icon to circle your screen.');
               } else if (state === 'thinking') {
                 setMood('thinking');
@@ -222,12 +268,16 @@ export function HudWindow({
               } else if (state === 'speaking') {
                 setMood('happy');
                 setTopic('Explaining');
+                setIsInterim(false);
               } else if (state === 'acting') {
                 setMood('mcp');
                 setTopic('Acting');
+                setIsInterim(false);
                 if (detail) setCaption(detail);
               } else if (state === 'idle' || state === 'sleeping' || state === 'closed') {
                 setLiveActive(false);
+                setMuted(false);
+                setIsInterim(false);
                 updateAudioLevel(0);
                 setMood('silent');
                 setTopic('Standing by');
@@ -240,23 +290,27 @@ export function HudWindow({
                 }
               }
             },
-            onTranscript: (role, text) => {
+            onTranscript: (role, text, interim) => {
               if (role === 'user') {
-                setTopic('You');
+                setTopic(interim ? 'Hearing…' : 'You');
                 setCaption(text);
+                setIsInterim(Boolean(interim));
               } else {
                 setTopic('Explaining');
                 setCaption(text);
+                setIsInterim(false);
                 setMood('happy');
               }
             },
             onInterrupted: () => {
               setMood('listening');
               setTopic('Listening');
+              setIsInterim(false);
             },
             onError: (msg) => {
               setMood('alert');
               setTopic('Live error');
+              setIsInterim(false);
               setCaption(msg.slice(0, 140));
             },
             onMicLevel: updateAudioLevel,
@@ -267,13 +321,15 @@ export function HudWindow({
       } catch (err) {
         liveClientRef.current = null;
         setLiveActive(false);
+        setMuted(false);
+        setIsInterim(false);
         updateAudioLevel(0);
         setMood('alert');
         setTopic('Live could not start');
         setCaption(formatError(err).slice(0, 140));
       }
     },
-    [askPrompt, onPreviewAction, stopLive, updateAudioLevel]
+    [animateOut, askPrompt, onPreviewAction, stopLive, updateAudioLevel]
   );
 
   const toggleLive = useCallback(() => {
@@ -303,6 +359,10 @@ export function HudWindow({
 
     const unlisteners: (() => void)[] = [];
 
+    void ipcListen<{ x: number; y: number }>('koko://cursor-gaze', (pt) => {
+      if (alive) localGazeRef.current = pt;
+    }).then((u) => unlisteners.push(u));
+
     void ipcListen<AppSettings>('koko://settings', (next) => {
       if (!alive) return;
       setSettings((prev) => ({ ...prev, ...next }));
@@ -325,6 +385,9 @@ export function HudWindow({
         void startLive(payload.prompt);
       } else if (payload.action === 'stop_live') {
         stopLive();
+      } else if (payload.action === 'dismiss') {
+        stopLive();
+        animateOut();
       } else if (payload.action === 'ask' && payload.prompt) {
         void askPrompt(payload.prompt);
       }
@@ -343,6 +406,7 @@ export function HudWindow({
       if (text) {
         setSelectionText(text);
         setTypingMode(false);
+        setIsInterim(false);
         setTopic('Selected text');
         setCaption(text.slice(0, 120));
         setMood('scanning');
@@ -353,6 +417,7 @@ export function HudWindow({
     void ipcListen<{ rect?: unknown }>('koko://lasso-captured', () => {
       if (!alive) return;
       setMood('scanning');
+      setIsInterim(false);
       setTopic('Screen highlighted');
       setCaption('Ask anything about that region…');
       setTypingMode(true);
@@ -364,6 +429,7 @@ export function HudWindow({
       if (!alive) return;
       if (payload.label) {
         setMood('mcp');
+        setIsInterim(false);
         setTopic('Acting');
         setCaption(payload.label);
       }
@@ -375,7 +441,7 @@ export function HudWindow({
       liveClientRef.current?.stop();
       freeVoiceRef.current?.stop();
     };
-  }, [askPrompt, isPreview, startLive, stopLive, toggleLive]);
+  }, [animateOut, askPrompt, isPreview, startLive, stopLive, toggleLive]);
 
   const handleOpenLasso = () => {
     setBounce((b) => b + 1);
@@ -393,15 +459,6 @@ export function HudWindow({
     }
     void ipcInvoke('open_settings_window');
   };
-
-  const animateOut = useCallback(() => {
-    if (isPreview) return;
-    setPhase('exit');
-    if (exitTimer.current) window.clearTimeout(exitTimer.current);
-    exitTimer.current = window.setTimeout(() => {
-      void ipcInvoke('dismiss_hud').catch(() => {});
-    }, 230);
-  }, [isPreview]);
 
   const handleDismiss = () => {
     stopLive();
@@ -424,7 +481,9 @@ export function HudWindow({
   };
 
   const eyebrowState = liveActive
-    ? 'LISTENING'
+    ? muted
+      ? 'MUTED'
+      : 'LISTENING'
     : busy
       ? 'THINKING'
       : mood === 'mcp'
@@ -455,6 +514,25 @@ export function HudWindow({
         </div>
       )}
 
+      {!selectionText && typingMode && !draft.trim() && (
+        <div className="hud-prompts-strip" aria-label="Quick actions">
+          {QUICK_PROMPTS.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setTypingMode(false);
+                setDraft('');
+                void askPrompt(item.prompt, false, item.label);
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
+
       <div className={`hud-shell ${liveActive ? 'is-live' : ''}`}>
         <div
           className="hud-avatar-drag"
@@ -463,7 +541,13 @@ export function HudWindow({
             if (e.button === 0 && !isPreview) startNativeDrag();
           }}
         >
-          <KokoEyes mood={mood} audioLevelRef={audioLevelRef} bounceSignal={bounce} size={46} />
+          <KokoEyes
+            mood={mood}
+            gazeRef={activeGazeRef}
+            audioLevelRef={audioLevelRef}
+            bounceSignal={bounce}
+            size={46}
+          />
         </div>
 
         <div
@@ -476,7 +560,7 @@ export function HudWindow({
           }}
         >
           <div className="hud-eyebrow">
-            <span className={`hud-dot ${liveActive ? 'is-live' : busy ? 'is-busy' : ''}`} />
+            <span className={`hud-dot ${liveActive ? (muted ? 'is-muted' : 'is-live') : busy ? 'is-busy' : ''}`} />
             <span>KOKO · {eyebrowState}</span>
           </div>
 
@@ -510,19 +594,43 @@ export function HudWindow({
                 onBlur={() => {
                   if (!draft.trim()) setTypingMode(false);
                 }}
-                placeholder="Ask about your screen or type anything…"
+                placeholder="Ask about your screen…"
                 aria-label="Ask koko"
               />
             </form>
           ) : (
             <>
               <div className="hud-topic">{topic}</div>
-              <div className="hud-caption">{caption}</div>
+              <div className={`hud-caption ${isInterim ? 'is-interim' : ''}`}>{caption}</div>
             </>
           )}
         </div>
 
         <div className="hud-actions">
+          {liveActive && (
+            <button
+              type="button"
+              className={`hud-icon-btn ${muted ? 'is-muted' : ''}`}
+              onClick={toggleMute}
+              title={muted ? 'Unmute microphone' : 'Mute microphone'}
+              aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
+              aria-pressed={muted}
+            >
+              {muted ? (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V5a3 3 0 0 0-5.94-.6" />
+                  <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23" />
+                  <path d="M12 19v3M8 22h8M2 2l20 20" />
+                </svg>
+              ) : (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="9" y="2" width="6" height="11" rx="3" />
+                  <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8" />
+                </svg>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             className={`hud-icon-btn ${liveActive ? 'is-active' : ''}`}

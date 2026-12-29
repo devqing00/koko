@@ -28,7 +28,7 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
       cards: [
         {
           kind: 'takeaway',
-          title: 'The koko',
+          title: 'The catch',
           body: 'Silent auto-renewal locks you into 12 months at 2.4× the Starter rate unless written notice lands 30 days ahead.',
           accent: 'Cancel by Day 30',
         },

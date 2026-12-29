@@ -401,22 +401,49 @@ pub fn find_agy_binary() -> Option<PathBuf> {
                     }
                     continue;
                 }
-                let mut cmd = std::process::Command::new(&cand);
-                cmd.arg("--version");
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(CREATE_NO_WINDOW);
-                }
-                if let Ok(out) = cmd.output() {
-                    if out.status.success() {
-                        return Some(cand);
-                    }
+                if run_version_with_timeout(&cand, 2000).is_some() {
+                    return Some(cand);
                 }
             }
             None
         })
         .clone()
+}
+
+fn run_version_with_timeout(bin: &PathBuf, timeout_ms: u64) -> Option<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let out = child.wait_with_output().ok()?;
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Some(s);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 pub fn detect_agy() -> AgyStatus {
@@ -433,19 +460,7 @@ pub fn detect_agy() -> AgyStatus {
             bundled_mcp_path,
         };
     };
-    let mut cmd = std::process::Command::new(&bin);
-    cmd.arg("--version");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let version = cmd
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    let version = run_version_with_timeout(&bin, 2000).filter(|s| !s.is_empty());
 
     AgyStatus {
         installed: true,

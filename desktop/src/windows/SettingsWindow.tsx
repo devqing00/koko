@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { KokoEyes } from '../components/KokoEyes';
 import { LiveAudioPlayer } from '../lib/liveAudio';
 import { formatError, ipcInvoke, ipcListen, isTauri, startNativeDrag } from '../lib/ipc';
@@ -28,11 +28,46 @@ export interface BridgeInfo {
   token_preview: string;
 }
 
+export interface AudioInputInfo {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface WakeStatus {
+  state: string;
+  detail: string;
+  engine?: string;
+  mic_name?: string;
+  model_ready?: boolean;
+}
+
+export interface MemoryTurn {
+  ts: string;
+  role: string;
+  text: string;
+}
+
+export interface DiagnosticsSnapshot {
+  version: string;
+  backend: string;
+  has_api_key: boolean;
+  wake: WakeStatus;
+  model_dir: string | null;
+  bridge_port: number;
+  bridge_ok: boolean;
+  data_dir: string;
+  log_path: string;
+  hotkeys: string[];
+  recent_logs: string[];
+}
+
 export interface SettingsWindowProps {
   previewMode?: 'onboarding' | 'settings';
   previewSettings?: AppSettings;
   previewUsage?: TokenLedger;
   previewHasKey?: boolean;
+  previewGazeRef?: MutableRefObject<{ x: number; y: number } | null>;
   onPreviewSettingsChange?: (s: AppSettings) => void;
   onPreviewComplete?: (s: AppSettings) => void;
 }
@@ -51,6 +86,71 @@ const FALLBACK_USAGE: TokenLedger = {
   cache_hits: 5,
   skipped_unchanged_screens: 9,
 };
+
+const PREVIEW_MICS: AudioInputInfo[] = [
+  { id: 'default-usb', name: 'USB Studio Microphone (Preview)', is_default: true },
+  { id: 'array-laptop', name: 'Realtek Microphone Array', is_default: false },
+];
+
+const PREVIEW_HISTORY: MemoryTurn[] = [
+  {
+    ts: new Date(Date.now() - 1000 * 60 * 18).toISOString(),
+    role: 'user',
+    text: 'What is hidden in clause 4.2 of this renewal agreement?',
+  },
+  {
+    ts: new Date(Date.now() - 1000 * 60 * 18 + 3000).toISOString(),
+    role: 'koko',
+    text: 'Auto-renewal locks in 12 months at $29/mo unless you cancel 30 days ahead.',
+  },
+  {
+    ts: new Date(Date.now() - 1000 * 60 * 6).toISOString(),
+    role: 'user',
+    text: 'Why is syncAll taking 2.4 seconds?',
+  },
+  {
+    ts: new Date(Date.now() - 1000 * 60 * 6 + 2500).toISOString(),
+    role: 'koko',
+    text: 'Each upload awaits in sequence — Promise.all() drops it to ~180 ms.',
+  },
+];
+
+const PREVIEW_DIAGNOSTICS: DiagnosticsSnapshot = {
+  version: '2.2.0',
+  backend: 'gemini',
+  has_api_key: true,
+  wake: {
+    state: 'listening',
+    detail: 'Say "Hey koko" anytime',
+    engine: 'Zipformer KWS (offline)',
+    mic_name: 'USB Studio Microphone (Preview)',
+    model_ready: true,
+  },
+  model_dir: '%LOCALAPPDATA%\\Programs\\koko\\models\\kws',
+  bridge_port: 47821,
+  bridge_ok: true,
+  data_dir: '%LOCALAPPDATA%\\koko',
+  log_path: '%LOCALAPPDATA%\\koko\\koko.log',
+  hotkeys: ['Ctrl+Alt+K', 'Ctrl+Shift+K', 'Ctrl+Shift+E', 'Ctrl+Shift+Q'],
+  recent_logs: [
+    '08:14:02.114 [INFO] [app] --- koko v2.2.0 starting (windows) ---',
+    '08:14:02.192 [INFO] [win] created settings window (540x680, visible=true, post_install=false)',
+    '08:14:02.241 [INFO] [wake] state=listening mic=\'USB Studio Microphone\' model=true Say "Hey koko" anytime',
+    '08:14:02.310 [INFO] [bridge] listening on 127.0.0.1:47821',
+  ],
+};
+
+const SENSITIVITY_OPTIONS: { id: 'sensitive' | 'balanced' | 'strict'; label: string }[] = [
+  { id: 'sensitive', label: 'Sensitive' },
+  { id: 'balanced', label: 'Balanced' },
+  { id: 'strict', label: 'Strict' },
+];
+
+function formatTurnTime(ts: string): string {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
 
 function ToggleSwitch({
   checked,
@@ -96,13 +196,12 @@ function WinControls({ onClose, onMin }: { onClose: () => void; onMin: () => voi
   );
 }
 
-type WakeStatus = { state: string; detail: string };
-
 export function SettingsWindow({
   previewMode,
   previewSettings,
   previewUsage,
   previewHasKey,
+  previewGazeRef,
   onPreviewSettingsChange,
   onPreviewComplete,
 }: SettingsWindowProps) {
@@ -112,11 +211,19 @@ export function SettingsWindow({
   const [hasKey, setHasKey] = useState<boolean>(previewHasKey ?? false);
   const [agyStatus, setAgyStatus] = useState<AgyStatus | null>(null);
   const [bridgeInfo, setBridgeInfo] = useState<BridgeInfo | null>(null);
-  const [loaded, setLoaded] = useState(isPreview);
+  const [audioInputs, setAudioInputs] = useState<AudioInputInfo[]>(isPreview ? PREVIEW_MICS : []);
+  const [history, setHistory] = useState<MemoryTurn[]>(isPreview ? PREVIEW_HISTORY : []);
+  const [historyQuery, setHistoryQuery] = useState('');
+  const [copiedTurnIdx, setCopiedTurnIdx] = useState<number | null>(null);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot | null>(isPreview ? PREVIEW_DIAGNOSTICS : null);
+  const [diagCopied, setDiagCopied] = useState(false);
 
   const [wizardMode, setWizardMode] = useState<boolean>(previewMode === 'onboarding');
   const [step, setStep] = useState(0);
-  const [activeTab, setActiveTab] = useState<'general' | 'power'>('general');
+  const [activeTab, setActiveTab] = useState<'general' | 'history' | 'power'>('general');
+  const [postInstallBanner, setPostInstallBanner] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.location.hash.includes('post_install=1')
+  );
 
   const [keyDraft, setKeyDraft] = useState('');
   const [keyBusy, setKeyBusy] = useState(false);
@@ -126,8 +233,12 @@ export function SettingsWindow({
   const [micError, setMicError] = useState<string | null>(null);
   const [micActive, setMicActive] = useState(false);
   const micBarRef = useRef<HTMLDivElement | null>(null);
+  const wakeBarRef = useRef<HTMLDivElement | null>(null);
   const audioLevelRef = useRef(0);
   const micCleanupRef = useRef<(() => void) | null>(null);
+  const localGazeRef = useRef<{ x: number; y: number } | null>(null);
+  const activeGazeRef = previewGazeRef ?? localGazeRef;
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
@@ -140,27 +251,73 @@ export function SettingsWindow({
   const [memoryDone, setMemoryDone] = useState(false);
   const [bounce, setBounce] = useState(0);
   const [dir, setDir] = useState<1 | -1>(1);
-  const [wakeStatus, setWakeStatus] = useState<WakeStatus>({ state: 'off', detail: '' });
-  const [wakeHeard, setWakeHeard] = useState(false);
+  const [wakeStatus, setWakeStatus] = useState<WakeStatus>({
+    state: isPreview ? 'listening' : 'off',
+    detail: isPreview ? 'Say "Hey koko" anytime' : '',
+    engine: 'Zipformer KWS (offline)',
+    mic_name: isPreview ? PREVIEW_MICS[0].name : '',
+    model_ready: isPreview,
+  });
+  const [wakeHeard, setWakeHeard] = useState<string | null>(null);
+  const [inlineWakeTest, setInlineWakeTest] = useState(false);
 
   const go = (n: number) => {
     setDir(n >= step ? 1 : -1);
     setStep(Math.max(0, Math.min(4, n)));
     setBounce((b) => b + 1);
   };
+
   const dragStart = (e: React.PointerEvent) => {
     if (e.button !== 0 || isPreview) return;
     if ((e.target as HTMLElement).closest('button,input,a,label,select')) return;
     startNativeDrag();
   };
+
   const closeWindow = () => {
     if (isPreview) return;
     void ipcInvoke('close_settings_window').catch(() => {});
   };
+
   const minimizeWindow = () => {
     if (isPreview) return;
     void ipcInvoke('minimize_settings_window').catch(() => {});
   };
+
+  const refreshDiagnostics = useCallback(async () => {
+    if (isPreview) {
+      setDiagnostics(PREVIEW_DIAGNOSTICS);
+      return;
+    }
+    try {
+      const snap = await ipcInvoke<DiagnosticsSnapshot>('get_diagnostics');
+      setDiagnostics(snap);
+      if (snap.wake) setWakeStatus(snap.wake);
+    } catch {
+      // ignore transient errors
+    }
+  }, [isPreview]);
+
+  const refreshHistory = useCallback(async () => {
+    if (isPreview) return;
+    try {
+      const items = await ipcInvoke<MemoryTurn[]>('get_memory');
+      setHistory(items);
+    } catch {
+      // ignore
+    }
+  }, [isPreview]);
+
+  // Reset scroll offset cleanly whenever switching tabs
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+    if (!wizardMode && activeTab === 'history') {
+      void refreshHistory();
+    } else if (!wizardMode && activeTab === 'power') {
+      void refreshDiagnostics();
+    }
+  }, [activeTab, wizardMode, refreshHistory, refreshDiagnostics]);
 
   // Sync external preview mode switches
   useEffect(() => {
@@ -174,42 +331,88 @@ export function SettingsWindow({
     if (previewSettings) setSettings(previewSettings);
   }, [previewSettings]);
 
-  // Initial native load
+  // Non-blocking independent hydration — NEVER blanks the window if one IPC is slow!
   useEffect(() => {
     if (isPreview) return;
     let alive = true;
-    (async () => {
-      try {
-        const [s, u, hk, agy, bi] = await Promise.all([
-          ipcInvoke<AppSettings>('get_settings'),
-          ipcInvoke<TokenLedger>('get_usage'),
-          ipcInvoke<boolean>('has_api_key'),
-          ipcInvoke<AgyStatus>('detect_agy'),
-          ipcInvoke<BridgeInfo>('get_bridge_info'),
-        ]);
+
+    void ipcInvoke<AppSettings>('get_settings')
+      .then((s) => {
         if (!alive) return;
         const merged = { ...DEFAULT_SETTINGS, ...s };
         setSettings(merged);
-        setUsage(u);
-        setHasKey(hk);
-        setAgyStatus(agy);
-        setBridgeInfo(bi);
         setWizardMode(!merged.onboarding_complete);
-      } catch {
-        // fallback defaults
-      } finally {
-        if (alive) setLoaded(true);
-      }
-    })();
+      })
+      .catch(() => {});
+
+    void ipcInvoke<boolean>('has_api_key')
+      .then((hk) => alive && setHasKey(hk))
+      .catch(() => {});
+
+    void ipcInvoke<TokenLedger>('get_usage')
+      .then((u) => alive && setUsage(u))
+      .catch(() => {});
+
+    void ipcInvoke<WakeStatus>('get_wake_status')
+      .then((st) => alive && setWakeStatus(st))
+      .catch(() => {});
+
+    void ipcInvoke<AudioInputInfo[]>('list_audio_inputs')
+      .then((list) => alive && setAudioInputs(list))
+      .catch(() => {});
+
+    void ipcInvoke<BridgeInfo>('get_bridge_info')
+      .then((bi) => alive && setBridgeInfo(bi))
+      .catch(() => {});
+
+    void ipcInvoke<MemoryTurn[]>('get_memory')
+      .then((items) => alive && setHistory(items))
+      .catch(() => {});
+
+    void ipcInvoke<DiagnosticsSnapshot>('get_diagnostics')
+      .then((d) => alive && setDiagnostics(d))
+      .catch(() => {});
+
+    void ipcInvoke<AgyStatus>('detect_agy')
+      .then((agy) => alive && setAgyStatus(agy))
+      .catch(() => {});
 
     const unlisteners: (() => void)[] = [];
     void ipcListen<AppSettings>('koko://settings', (next) => {
       if (alive) setSettings((prev) => ({ ...prev, ...next }));
     }).then((u) => unlisteners.push(u));
-    void ipcInvoke<WakeStatus>('get_wake_status').then((st) => alive && setWakeStatus(st)).catch(() => {});
-    void ipcListen<WakeStatus>('koko://wake-status', (st) => alive && setWakeStatus(st)).then((u) => unlisteners.push(u));
+    void ipcListen<{ wizard?: boolean }>('koko://settings-mode', (p) => {
+      if (!alive || typeof p.wizard !== 'boolean') return;
+      setWizardMode(p.wizard);
+      if (p.wizard) setStep(0);
+    }).then((u) => unlisteners.push(u));
+    void ipcListen<{ x: number; y: number }>('koko://cursor-gaze', (pt) => {
+      if (alive) localGazeRef.current = pt;
+    }).then((u) => unlisteners.push(u));
+    void ipcListen<WakeStatus>('koko://wake-status', (st) => {
+      if (alive) setWakeStatus(st);
+    }).then((u) => unlisteners.push(u));
+    void ipcListen<{ level?: number }>('koko://wake-level', (p) => {
+      if (!alive) return;
+      const lvl = Math.max(0.03, Math.min(1, Number(p.level ?? 0)));
+      audioLevelRef.current = lvl;
+      if (wakeBarRef.current) {
+        wakeBarRef.current.style.transform = `scaleX(${lvl.toFixed(3)})`;
+      }
+    }).then((u) => unlisteners.push(u));
+    void ipcListen<{ kind?: string; text?: string; score?: number }>('koko://wake-heard', (p) => {
+      if (!alive) return;
+      setWakeHeard(p.text || 'Hey koko');
+      setBounce((b) => b + 1);
+      window.setTimeout(() => {
+        if (alive) setWakeHeard(null);
+      }, 3200);
+    }).then((u) => unlisteners.push(u));
     void ipcListen<TokenLedger>('koko://usage', (next) => {
       if (alive) setUsage(next);
+    }).then((u) => unlisteners.push(u));
+    void ipcListen('koko://post-install', () => {
+      if (alive) setPostInstallBanner(true);
     }).then((u) => unlisteners.push(u));
 
     return () => {
@@ -226,7 +429,7 @@ export function SettingsWindow({
     };
   }, []);
 
-  // Mic test lifecycle: ONLY active on Onboarding Step 2
+  // Mic test lifecycle: ONLY active on Onboarding Step 3 (index 2)
   useEffect(() => {
     if (!wizardMode || step !== 2) {
       micCleanupRef.current?.();
@@ -308,28 +511,19 @@ export function SettingsWindow({
     return cleanup;
   }, [wizardMode, step, isPreview]);
 
-  // Live wake-word test on the last onboarding step (native listener, not WebView speech)
+  // Live WASAPI wake-word test on Onboarding Step 5 OR General inline test toggle
+  const wakeTestWanted = (wizardMode && step === 4) || (!wizardMode && inlineWakeTest);
   useEffect(() => {
-    if (!wizardMode || step !== 4 || isPreview) return;
-    let alive = true;
-    const un: (() => void)[] = [];
-    setWakeHeard(false);
+    if (!wakeTestWanted || isPreview) return;
+    setWakeHeard(null);
+    void ipcInvoke('set_wake_level_stream', { enabled: true }).catch(() => {});
     void ipcInvoke('wake_test', { on: true }).catch(() => {});
-    void ipcInvoke<WakeStatus>('get_wake_status')
-      .then((st) => alive && setWakeStatus(st))
-      .catch(() => {});
-    void ipcListen<WakeStatus>('koko://wake-status', (st) => alive && setWakeStatus(st)).then((u) => un.push(u));
-    void ipcListen('koko://wake-heard', () => {
-      if (!alive) return;
-      setWakeHeard(true);
-      setBounce((b) => b + 1);
-    }).then((u) => un.push(u));
     return () => {
-      alive = false;
-      un.forEach((f) => f());
       void ipcInvoke('wake_test', { on: false }).catch(() => {});
+      void ipcInvoke('set_wake_level_stream', { enabled: false }).catch(() => {});
+      if (wakeBarRef.current) wakeBarRef.current.style.transform = 'scaleX(0.03)';
     };
-  }, [wizardMode, step, isPreview]);
+  }, [wakeTestWanted, isPreview]);
 
   const commitSettings = async (next: AppSettings) => {
     setSettings(next);
@@ -399,7 +593,7 @@ export function SettingsWindow({
     if (isPreview) {
       window.setTimeout(() => {
         setPreviewingVoice(null);
-        setVoiceNotice(`Selected ${voiceId}. Live audio sample plays when your Gemini key is connected.`);
+        setVoiceNotice(`Selected ${voiceId}. Live sample plays once your key is connected.`);
       }, 320);
       return;
     }
@@ -474,6 +668,23 @@ export function SettingsWindow({
     }
   };
 
+  const handleCopyDiagnostics = () => {
+    const snap = diagnostics ?? PREVIEW_DIAGNOSTICS;
+    const text = JSON.stringify(snap, null, 2);
+    void navigator.clipboard?.writeText(text).then(() => {
+      setDiagCopied(true);
+      window.setTimeout(() => setDiagCopied(false), 1600);
+    });
+  };
+
+  const handleRerunSetup = () => {
+    setWizardMode(true);
+    setStep(0);
+    if (!isPreview) {
+      void ipcInvoke('set_settings_window_mode', { wizard: true }).catch(() => {});
+    }
+  };
+
   const runway = estimateQueriesForCredit(settings.credit_pool_usd || 80, settings.model_tier);
   const scriptPath =
     agyStatus?.bundled_mcp_path || '%LOCALAPPDATA%\\Programs\\koko\\koko-mcp.mjs';
@@ -494,22 +705,29 @@ export function SettingsWindow({
   const eyeMood: EyeMood = wakeHeard
     ? 'happy'
     : keyBusy || mcpBusy
-    ? 'thinking'
-    : previewingVoice || micActive
-      ? 'listening'
-      : micHeard && step === 2
-        ? 'happy'
-        : 'idle';
+      ? 'thinking'
+      : previewingVoice || micActive || inlineWakeTest
+        ? 'listening'
+        : micHeard && step === 2
+          ? 'happy'
+          : 'idle';
 
   const firstName = settings.user_name.trim().split(/\s+/)[0] || '';
+  const selectedMicLabel =
+    wakeStatus.mic_name ||
+    audioInputs.find((m) => m.id === settings.mic_device)?.name ||
+    audioInputs.find((m) => m.is_default)?.name ||
+    'System default mic';
+  const engineBadge = `Offline Zipformer Neural KWS · ${selectedMicLabel}`;
 
-  if (!loaded) {
-    return (
-      <main className="native-settings-shell is-loading">
-        <KokoEyes mood="idle" size={44} />
-      </main>
-    );
-  }
+  const filteredHistory = history
+    .filter((t) => {
+      const q = historyQuery.trim().toLowerCase();
+      if (!q) return true;
+      return t.text.toLowerCase().includes(q) || t.role.toLowerCase().includes(q);
+    })
+    .slice()
+    .reverse();
 
   // ── Mode A: 5-Step Onboarding (paper + vermilion split, mirrors the landing page) ─────────
   if (wizardMode) {
@@ -530,7 +748,13 @@ export function SettingsWindow({
             k<span>o</span>k<span>o</span>
           </div>
           <div className="ob-eyes">
-            <KokoEyes mood={eyeMood} audioLevelRef={audioLevelRef} bounceSignal={bounce} size={104} />
+            <KokoEyes
+              mood={eyeMood}
+              gazeRef={activeGazeRef}
+              audioLevelRef={audioLevelRef}
+              bounceSignal={bounce}
+              size={104}
+            />
           </div>
           <div className="ob-numeral" key={step} data-dir={dir}>
             <b>0{step + 1}</b>
@@ -551,7 +775,7 @@ export function SettingsWindow({
 
         <section className="ob-main">
           <header className="ob-bar" onPointerDown={dragStart}>
-            <span className="ob-bar-title">Setup</span>
+            <span className="ob-bar-title">Setup · v2.2</span>
             <WinControls onClose={closeWindow} onMin={minimizeWindow} />
           </header>
 
@@ -665,8 +889,24 @@ export function SettingsWindow({
               <div className="ob-stage">
                 <h1 className="ob-h1">Say something.</h1>
                 <p className="ob-sub">
-                  A quick mic check. Nothing is recorded, sent or billed while you do this.
+                  Quick mic check. Nothing is recorded, sent, or billed.
                 </p>
+                <label className="ob-mic-select-wrap">
+                  <span>Input microphone</span>
+                  <select
+                    className="ob-mic-select"
+                    value={settings.mic_device}
+                    onChange={(e) => void commitSettings({ ...settings, mic_device: e.target.value })}
+                    aria-label="Input microphone"
+                  >
+                    <option value="">System default</option>
+                    {audioInputs.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}{m.is_default ? ' (Default)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <div className={`ob-mic ${micHeard ? 'is-heard' : ''} ${micActive ? 'is-on' : ''}`}>
                   <div className="ob-mic-head">
                     <span className="ob-pulse" />
@@ -727,25 +967,26 @@ export function SettingsWindow({
                     );
                   })}
                 </div>
-                {voiceNotice && <p className="ob-note">{voiceNotice}</p>}
+                <p className="ob-note ob-voice-notice">{voiceNotice || '\u00A0'}</p>
               </div>
             )}
 
             {step === 4 && (
-              <div className="ob-stage">
+              <div className="ob-stage is-step-wake">
                 <h1 className="ob-h1">
                   Try it{firstName ? `, ${firstName}` : ''}.<br />
                   Say “Hey koko”.
                 </h1>
+                <div className="ob-wake-meta">{engineBadge}</div>
                 <div
                   className={`ob-wake ${wakeHeard ? 'is-heard' : wakeErr ? 'is-err' : wakeLive ? 'is-live' : ''}`}
                   role="status"
                 >
                   <span className="ob-wake-orb" />
-                  <div>
+                  <div className="ob-wake-copy">
                     <strong>
                       {wakeHeard
-                        ? 'I heard you.'
+                        ? `I heard “${wakeHeard}”.`
                         : wakeErr
                           ? 'Wake word is not available'
                           : wakeLive || isPreview
@@ -754,24 +995,50 @@ export function SettingsWindow({
                     </strong>
                     <p>
                       {wakeHeard
-                        ? 'That is all it takes. I will wake up like that anywhere in Windows.'
+                        ? 'Say “Stop koko” while speaking to dismiss me instantly.'
                         : wakeErr
                           ? wakeStatus.detail || 'Use Ctrl+Alt+K instead.'
-                          : 'Runs on your PC. Nothing is sent anywhere until you actually talk to me.'}
+                          : 'Runs offline on your PC. Say “Stop koko” anytime to dismiss.'}
                     </p>
+                    <div className="ob-wake-meter">
+                      <div className="ob-meter-fill" ref={wakeBarRef} />
+                    </div>
                   </div>
                   {isPreview && !wakeHeard && (
-                    <button type="button" className="ob-btn is-line is-small" onClick={() => setWakeHeard(true)}>
+                    <button
+                      type="button"
+                      className="ob-btn is-line is-small"
+                      onClick={() => {
+                        setWakeHeard('Hey koko');
+                        if (wakeBarRef.current) wakeBarRef.current.style.transform = 'scaleX(0.76)';
+                      }}
+                    >
                       Simulate
                     </button>
                   )}
+                </div>
+
+                <div className="ob-sens-row">
+                  <span>Wake sensitivity</span>
+                  <div className="ob-sens-pills">
+                    {SENSITIVITY_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={settings.wake_sensitivity === opt.id ? 'is-on' : ''}
+                        onClick={() => void commitSettings({ ...settings, wake_sensitivity: opt.id })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <div className="ob-toggles">
                   <div className="ob-toggle">
                     <div>
                       <strong>Always listen for “Hey koko”</strong>
-                      <span>On-device. Zero tokens until you speak to me.</span>
+                      <span>Offline Zipformer model. Zero tokens until summoned.</span>
                     </div>
                     <ToggleSwitch
                       checked={settings.wake_word_enabled}
@@ -839,16 +1106,22 @@ export function SettingsWindow({
     );
   }
 
-  // ── Mode B: Full Native Settings Window ────────────────────────────────────
+  // ── Mode B: Full Native Settings Window (General | History | Power & Diagnostics) ─────────
   return (
     <main className="native-settings-shell">
       <header className="ns-header" onPointerDown={dragStart}>
         <div className="ns-header-left">
-          <KokoEyes mood={eyeMood} audioLevelRef={audioLevelRef} bounceSignal={bounce} size={36} />
+          <KokoEyes
+            mood={eyeMood}
+            gazeRef={activeGazeRef}
+            audioLevelRef={audioLevelRef}
+            bounceSignal={bounce}
+            size={36}
+          />
           <div>
             <h1 className="ns-title">koko settings</h1>
             <span className="ns-subtitle">
-              {hasKey ? 'Gemini Live 1 connected' : agyStatus?.installed ? 'Antigravity CLI ready' : 'Add Gemini key to go live'}
+              {hasKey ? 'Gemini Live 1' : agyStatus?.installed ? 'Antigravity CLI' : 'Add Gemini key'}
             </span>
           </div>
         </div>
@@ -865,18 +1138,34 @@ export function SettingsWindow({
           <button
             type="button"
             role="tab"
+            aria-selected={activeTab === 'history'}
+            className={activeTab === 'history' ? 'is-active' : ''}
+            onClick={() => setActiveTab('history')}
+          >
+            History
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={activeTab === 'power'}
             className={activeTab === 'power' ? 'is-active' : ''}
             onClick={() => setActiveTab('power')}
           >
-            Power &amp; MCP
+            Power &amp; Diagnostics
           </button>
         </div>
         <WinControls onClose={closeWindow} onMin={minimizeWindow} />
       </header>
 
-      <div className="ns-scroll">
-        {activeTab === 'general' ? (
+      {postInstallBanner && (
+        <div className="ns-banner" role="status">
+          <span>koko v2.2 installed — review settings or press Ctrl+Alt+K anytime.</span>
+          <button type="button" aria-label="Dismiss banner" onClick={() => setPostInstallBanner(false)}>×</button>
+        </div>
+      )}
+
+      <div className="ns-scroll" ref={scrollRef}>
+        {activeTab === 'general' && (
           <>
             <section className="ns-section">
               <label className="ns-label" htmlFor="settings-name">Your name</label>
@@ -955,16 +1244,33 @@ export function SettingsWindow({
               {voiceNotice && <p className="ns-note">{voiceNotice}</p>}
             </section>
 
+            <section className="ns-section">
+              <label className="ns-label" htmlFor="settings-mic">Input microphone</label>
+              <select
+                id="settings-mic"
+                className="ns-select"
+                value={settings.mic_device}
+                onChange={(e) => void commitSettings({ ...settings, mic_device: e.target.value })}
+              >
+                <option value="">System default</option>
+                {audioInputs.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}{m.is_default ? ' (Default)' : ''}
+                  </option>
+                ))}
+              </select>
+            </section>
+
             <section className="ns-section toggle-stack">
               <div className="ns-toggle-row">
                 <div>
-                  <strong>Wake word (&ldquo;Hey koko&rdquo;)</strong>
+                  <strong>Wake word (&ldquo;Hey koko&rdquo; / &ldquo;Stop koko&rdquo;)</strong>
                   <span className={wakeStatus.state === 'error' ? 'warn-txt' : ''}>
                     {wakeStatus.state === 'listening'
-                      ? 'Listening on this PC right now'
+                      ? `${wakeStatus.engine || 'Zipformer KWS'} · ${selectedMicLabel}`
                       : wakeStatus.state === 'error' || wakeStatus.state === 'unsupported'
                         ? wakeStatus.detail
-                        : 'Summon hands-free, fully on-device'}
+                        : 'Offline Zipformer neural spotter, zero tokens'}
                   </span>
                 </div>
                 <ToggleSwitch
@@ -973,6 +1279,55 @@ export function SettingsWindow({
                   ariaLabel="Toggle wake word"
                 />
               </div>
+
+              <div className="ns-sens-row">
+                <div>
+                  <span className="ns-label">Wake sensitivity</span>
+                  <div className="ns-sens-pills">
+                    {SENSITIVITY_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={settings.wake_sensitivity === opt.id ? 'is-active' : ''}
+                        onClick={() => void commitSettings({ ...settings, wake_sensitivity: opt.id })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={`ns-btn-outline ${inlineWakeTest ? 'is-testing' : ''}`}
+                  onClick={() => {
+                    const next = !inlineWakeTest;
+                    setInlineWakeTest(next);
+                    if (isPreview && next) {
+                      window.setTimeout(() => {
+                        setWakeHeard('Hey koko');
+                        if (wakeBarRef.current) wakeBarRef.current.style.transform = 'scaleX(0.74)';
+                      }, 450);
+                    }
+                  }}
+                >
+                  {inlineWakeTest ? 'Stop test' : 'Test Hey koko'}
+                </button>
+              </div>
+
+              {inlineWakeTest && (
+                <div className="ns-wake-test-bar">
+                  <div className="ns-row-between">
+                    <span className="ns-mono-soft">
+                      {wakeHeard ? `✓ Heard “${wakeHeard}”` : 'Listening on WASAPI mic…'}
+                    </span>
+                    <span className="ns-mono-soft">{selectedMicLabel}</span>
+                  </div>
+                  <div className="ob-wake-meter">
+                    <div className="ob-meter-fill" ref={wakeBarRef} />
+                  </div>
+                </div>
+              )}
+
               <div className="ns-toggle-row">
                 <div>
                   <strong>Start with Windows</strong>
@@ -1005,7 +1360,85 @@ export function SettingsWindow({
               </div>
             </section>
           </>
-        ) : (
+        )}
+
+        {activeTab === 'history' && (
+          <section className="ns-section ns-history-wrap">
+            <div className="ns-row-between">
+              <span className="ns-label">Recent 24h memory</span>
+              <button
+                type="button"
+                className="ns-btn-outline"
+                disabled={history.length === 0}
+                onClick={async () => {
+                  if (!isPreview) await ipcInvoke('clear_memory');
+                  setHistory([]);
+                  setMemoryDone(true);
+                  window.setTimeout(() => setMemoryDone(false), 1600);
+                }}
+              >
+                {memoryDone ? 'Cleared ✓' : 'Clear all'}
+              </button>
+            </div>
+            <input
+              type="search"
+              className="ns-input"
+              placeholder="Search recent conversations…"
+              value={historyQuery}
+              onChange={(e) => setHistoryQuery(e.target.value)}
+              aria-label="Search history"
+            />
+            {filteredHistory.length === 0 ? (
+              <div className="ns-history-empty">
+                {history.length === 0
+                  ? 'No turns saved in the last 24 hours.'
+                  : 'No matches for that filter.'}
+              </div>
+            ) : (
+              <div className="ns-history-list">
+                {filteredHistory.map((turn, idx) => (
+                  <article key={`${turn.ts}-${idx}`} className={`ns-history-item is-${turn.role}`}>
+                    <div className="ns-history-meta">
+                      <span className="ns-role-badge">
+                        {turn.role === 'user' ? 'You' : turn.role === 'mcp' ? 'MCP' : 'koko'}
+                      </span>
+                      <span className="ns-mono-soft">{formatTurnTime(turn.ts)}</span>
+                      <div className="ns-history-actions">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(turn.text).then(() => {
+                              setCopiedTurnIdx(idx);
+                              window.setTimeout(() => setCopiedTurnIdx(null), 1400);
+                            });
+                          }}
+                        >
+                          {copiedTurnIdx === idx ? '✓' : 'Copy'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!isPreview) {
+                              void ipcInvoke('summon_hud', {
+                                startLive: false,
+                                initialPrompt: `Follow up on: ${turn.text}`,
+                              });
+                            }
+                          }}
+                        >
+                          Follow up
+                        </button>
+                      </div>
+                    </div>
+                    <p>{turn.text}</p>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {activeTab === 'power' && (
           <>
             <section className="ns-section">
               <span className="ns-label">AI engine</span>
@@ -1166,33 +1599,59 @@ export function SettingsWindow({
               </div>
             </section>
 
-            <section className="ns-section ns-row-between">
-              <button
-                type="button"
-                className="ns-btn-outline"
-                onClick={async () => {
-                  if (!isPreview) await ipcInvoke('clear_memory');
-                  setMemoryDone(true);
-                  window.setTimeout(() => setMemoryDone(false), 1600);
-                }}
-              >
-                {memoryDone ? 'Memory cleared ✓' : 'Forget 24h memory'}
-              </button>
-              <span className="ns-mono-soft">Token diet: dHash + 60s sleep</span>
+            <section className="ns-section ns-diag-card">
+              <div className="ns-row-between">
+                <span className="ns-label">System Health &amp; Live Logs</span>
+                <span className="ns-mono-soft">v{diagnostics?.version || '2.2.0'}</span>
+              </div>
+              <div className="ns-diag-chips">
+                <span className={`ns-diag-chip ${(diagnostics?.has_api_key ?? hasKey) ? 'is-ok' : 'is-warn'}`}>
+                  API Key: {(diagnostics?.has_api_key ?? hasKey) ? 'Saved' : 'Missing'}
+                </span>
+                <span className={`ns-diag-chip ${diagnostics?.model_dir ? 'is-ok' : 'is-warn'}`}>
+                  KWS Model: {diagnostics?.model_dir ? 'Ready' : 'Missing'}
+                </span>
+                <span className={`ns-diag-chip ${diagnostics?.wake?.state === 'listening' ? 'is-ok' : 'is-muted'}`}>
+                  Mic: {diagnostics?.wake?.mic_name || selectedMicLabel}
+                </span>
+                <span className={`ns-diag-chip ${diagnostics?.bridge_ok ? 'is-ok' : 'is-warn'}`}>
+                  Bridge: 127.0.0.1:{diagnostics?.bridge_port ?? 47821}
+                </span>
+              </div>
+              <div className="ns-diag-hotkeys">
+                {(diagnostics?.hotkeys ?? ['Ctrl+Alt+K', 'Ctrl+Shift+K', 'Ctrl+Shift+E', 'Ctrl+Shift+Q']).map((hk) => (
+                  <kbd key={hk}>{hk}</kbd>
+                ))}
+              </div>
+              <pre className="ns-log-box">
+                {(diagnostics?.recent_logs ?? []).length > 0
+                  ? (diagnostics?.recent_logs ?? []).join('\n')
+                  : 'No log entries yet.'}
+              </pre>
+              <div className="ns-diag-actions">
+                <button type="button" className="ns-btn-outline" onClick={() => void refreshDiagnostics()}>
+                  Refresh
+                </button>
+                <button
+                  type="button"
+                  className="ns-btn-outline"
+                  onClick={() => {
+                    if (!isPreview) void ipcInvoke('open_log_folder').catch(() => {});
+                  }}
+                >
+                  Open log folder
+                </button>
+                <button type="button" className="ns-btn-outline" onClick={handleCopyDiagnostics}>
+                  {diagCopied ? 'Copied ✓' : 'Copy diagnostics'}
+                </button>
+              </div>
             </section>
           </>
         )}
       </div>
 
       <footer className="ns-footer">
-        <button
-          type="button"
-          className="ns-btn-ghost"
-          onClick={() => {
-            setWizardMode(true);
-            setStep(0);
-          }}
-        >
+        <button type="button" className="ns-btn-ghost" onClick={handleRerunSetup}>
           Re-run setup
         </button>
         <button

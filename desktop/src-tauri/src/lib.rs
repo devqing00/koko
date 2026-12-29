@@ -4,6 +4,7 @@ pub mod capture;
 pub mod gemini;
 pub mod keyring;
 pub mod live;
+pub mod log;
 pub mod memory;
 pub mod state;
 pub mod system_ctl;
@@ -17,13 +18,17 @@ pub mod desktop {
     use crate::gemini::{self, AskRequest, AskResponse};
     use crate::keyring;
     use crate::live::{self, LiveClientMsg};
+    use crate::log;
     use crate::memory;
-    use crate::state::{now_epoch_ms, AppSettings, AppState, HitRect, LastCapture, TokenLedger, BRIDGE_PORT};
+    use crate::state::{
+        data_dir, now_epoch_ms, AppSettings, AppState, HitRect, LastCapture, TokenLedger,
+        BRIDGE_PORT,
+    };
     use crate::system_ctl::{self, InputAction};
-    use crate::wake;
+    use crate::wake::{self, WakeConfig, WakeKind};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use tauri::image::Image;
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -35,23 +40,97 @@ pub mod desktop {
     };
     use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
 
+    /// Unified WebView2 arguments applied to EVERY window in the process.
+    /// Mismatched CoreWebView2EnvironmentOptions cause ERROR_INVALID_STATE (0x8007139F)!
+    const COMMON_WEBVIEW_ARGS: &str =
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+
     static WAKE_TEST: AtomicBool = AtomicBool::new(false);
-    static WAKE_ON: AtomicBool = AtomicBool::new(false);
+    static WIN_BUILD_LOCK: Mutex<()> = Mutex::new(());
+
     const WIZARD_W: f64 = 840.0;
     const WIZARD_H: f64 = 560.0;
-    const SETTINGS_W: f64 = 496.0;
-    const SETTINGS_H: f64 = 660.0;
-
+    const SETTINGS_W: f64 = 540.0;
+    const SETTINGS_H: f64 = 680.0;
     const HUD_W: f64 = 480.0;
-    const HUD_H: f64 = 148.0;
+    const HUD_H: f64 = 164.0;
     const CARD_W: f64 = 356.0;
-    const CARD_DEFAULT_H: f64 = 240.0;
+    const CARD_DEFAULT_H: f64 = 220.0;
+    const CARD_GAP: f64 = 14.0;
 
     fn hd_icon() -> Option<Image<'static>> {
         Image::from_bytes(include_bytes!("../icons/icon.png")).ok()
     }
 
-    fn work_area_logical(app: &AppHandle) -> (f64, f64, f64, f64, f64) {
+    fn webview_data_dir() -> std::path::PathBuf {
+        let dir = data_dir().join("webview2");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn apply_common_webview_opts<'a, R: tauri::Runtime, M: Manager<R>>(
+        builder: WebviewWindowBuilder<'a, R, M>,
+    ) -> WebviewWindowBuilder<'a, R, M> {
+        builder
+            .data_directory(webview_data_dir())
+            .additional_browser_args(COMMON_WEBVIEW_ARGS)
+            .on_permission_request(|_, kind| match kind {
+                PermissionKind::Microphone
+                | PermissionKind::Autoplay
+                | PermissionKind::ClipboardRead => PermissionResponse::Allow,
+                _ => PermissionResponse::Default,
+            })
+    }
+
+    fn build_window_logged<'a, R: tauri::Runtime, M: Manager<R>>(
+        builder: WebviewWindowBuilder<'a, R, M>,
+        label: &str,
+    ) -> Option<WebviewWindow<R>> {
+        let builder = apply_common_webview_opts(builder);
+        let builder = match hd_icon() {
+            Some(icon) => match builder.icon(icon) {
+                Ok(b) => b,
+                Err(e) => {
+                    log::err("win", format!("icon failed for {label}: {e}"));
+                    return None;
+                }
+            },
+            None => builder,
+        };
+        match builder.build() {
+            Ok(win) => Some(win),
+            Err(e) => {
+                log::err("win", format!("failed building {label} window: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Returns `(x, y, w, h, scale)` in logical coords for the monitor currently containing the cursor.
+    fn active_monitor_work_area(app: &AppHandle) -> (f64, f64, f64, f64, f64) {
+        if let Some((cx, cy)) = system_ctl::get_cursor_pos() {
+            if let Ok(monitors) = app.available_monitors() {
+                for mon in monitors {
+                    let pos = mon.position();
+                    let sz = mon.size();
+                    if cx >= pos.x
+                        && cx < pos.x + sz.width as i32
+                        && cy >= pos.y
+                        && cy < pos.y + sz.height as i32
+                    {
+                        let scale = mon.scale_factor().max(0.5);
+                        let work = mon.work_area();
+                        return (
+                            work.position.x as f64 / scale,
+                            work.position.y as f64 / scale,
+                            work.size.width as f64 / scale,
+                            work.size.height as f64 / scale,
+                            scale,
+                        );
+                    }
+                }
+            }
+        }
         if let Ok(Some(mon)) = app.primary_monitor() {
             let scale = mon.scale_factor().max(0.5);
             let work = mon.work_area();
@@ -66,90 +145,131 @@ pub mod desktop {
         (0.0, 0.0, 1280.0, 760.0, 1.0)
     }
 
-    fn settings_dims(app: &AppHandle) -> (f64, f64) {
-        let done = app
-            .try_state::<Arc<AppState>>()
-            .and_then(|s| s.settings.lock().ok().map(|g| g.onboarding_complete))
-            .unwrap_or(false);
-        if done { (SETTINGS_W, SETTINGS_H) } else { (WIZARD_W, WIZARD_H) }
+    fn settings_dims_for(wizard: bool) -> (f64, f64) {
+        if wizard {
+            (WIZARD_W, WIZARD_H)
+        } else {
+            (SETTINGS_W, SETTINGS_H)
+        }
     }
 
-    fn ensure_settings_window(app: &AppHandle) -> Option<WebviewWindow> {
-        let (sw, sh) = settings_dims(app);
-        if let Some(win) = app.get_webview_window("settings") {
-            let _ = win.set_size(LogicalSize::new(sw, sh));
-            let _ = win.center();
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-            return Some(win);
-        }
-        let mut builder = WebviewWindowBuilder::new(
-            app,
-            "settings",
-            WebviewUrl::App("index.html#settings".into()),
-        )
-        .title("koko settings")
-        .inner_size(sw, sh)
-        .resizable(false)
-        .maximizable(false)
-        .transparent(false)
-        .decorations(false)
-        .shadow(true)
-        .center()
-        .visible(true)
-        .focused(true)
-        .background_color(Color(14, 14, 17, 255))
-        .additional_browser_args("--autoplay-policy=no-user-gesture-required")
-        .on_permission_request(|_, kind| match kind {
-            PermissionKind::Microphone | PermissionKind::Autoplay | PermissionKind::ClipboardRead => {
-                PermissionResponse::Allow
-            }
-            _ => PermissionResponse::Default,
-        });
-        if let Some(icon) = hd_icon() {
-            builder = builder.icon(icon).unwrap_or_else(|_| unreachable!());
-        }
-        let win = builder.build().ok()?;
+    fn attach_settings_close_handler(win: &WebviewWindow, app: &AppHandle) {
         let hide_handle = win.clone();
+        let app_c = app.clone();
         win.on_window_event(move |ev| {
             if let WindowEvent::CloseRequested { api, .. } = ev {
-                api.prevent_close();
-                let _ = hide_handle.hide();
+                let done = app_c
+                    .try_state::<Arc<AppState>>()
+                    .and_then(|s| s.settings.lock().ok().map(|g| g.onboarding_complete))
+                    .unwrap_or(false);
+                if done {
+                    api.prevent_close();
+                    let _ = hide_handle.hide();
+                } else {
+                    api.prevent_close();
+                    if let Some(st) = app_c.try_state::<Arc<AppState>>() {
+                        shutdown_all_and_exit(&app_c, st.inner().clone());
+                    } else {
+                        app_c.exit(0);
+                    }
+                }
             }
         });
+    }
+
+    fn build_settings_window_sync(
+        app: &AppHandle,
+        wizard: bool,
+        visible: bool,
+        post_install: bool,
+    ) -> Option<WebviewWindow> {
+        let _guard = WIN_BUILD_LOCK.lock().ok();
+        if let Some(win) = app.get_webview_window("settings") {
+            return Some(win);
+        }
+        let (sw, sh) = settings_dims_for(wizard);
+        let url = if post_install && !wizard {
+            "index.html#settings?post_install=1"
+        } else {
+            "index.html#settings"
+        };
+        let builder = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
+            .title("koko settings")
+            .inner_size(sw, sh)
+            .resizable(false)
+            .maximizable(false)
+            .transparent(false)
+            .decorations(false)
+            .shadow(true)
+            .center()
+            .visible(visible)
+            .focused(visible)
+            .background_color(Color(14, 14, 17, 255));
+        let win = build_window_logged(builder, "settings")?;
+        attach_settings_close_handler(&win, app);
+        log::info(
+            "win",
+            format!("created settings window ({sw}x{sh}, visible={visible}, post_install={post_install})"),
+        );
         Some(win)
     }
 
+    fn show_settings_window_existing(app: &AppHandle, wizard: bool) -> bool {
+        let Some(win) = app.get_webview_window("settings") else {
+            return false;
+        };
+        let (sw, sh) = settings_dims_for(wizard);
+        // Show first, then resize + center so WebView2 always receives WM_SIZE repaint on Windows.
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_size(LogicalSize::new(sw, sh));
+        let _ = win.center();
+        let _ = win.set_focus();
+        let _ = win.emit("koko://settings-mode", json!({ "wizard": wizard }));
+        true
+    }
+
+    /// Always safe to call from async commands or spawned tasks — NEVER blocks Win32 UI callbacks.
+    async fn open_settings_safe(app: AppHandle, force_wizard: Option<bool>) {
+        let wizard = match force_wizard {
+            Some(w) => w,
+            None => app
+                .try_state::<Arc<AppState>>()
+                .and_then(|s| s.settings.lock().ok().map(|g| !g.onboarding_complete))
+                .unwrap_or(false),
+        };
+        if show_settings_window_existing(&app, wizard) {
+            return;
+        }
+        let app_c = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(win) = build_settings_window_sync(&app_c, wizard, true, false) {
+                let _ = win.show();
+                let _ = win.set_focus();
+                let _ = win.emit("koko://settings-mode", json!({ "wizard": wizard }));
+            }
+        })
+        .await;
+    }
+
     fn position_hud_bottom_center(app: &AppHandle, win: &WebviewWindow) {
-        let (wx, wy, ww, wh, _scale) = work_area_logical(app);
+        let (wx, wy, ww, wh, _scale) = active_monitor_work_area(app);
         let x = wx + (ww - HUD_W) * 0.5;
-        let y = wy + wh - HUD_H - 18.0;
+        let y = wy + wh - HUD_H - 14.0;
         let _ = win.set_position(LogicalPosition::new(x, y));
         let _ = win.set_size(LogicalSize::new(HUD_W, HUD_H));
     }
 
-    fn ensure_hud_window(app: &AppHandle, show_now: bool, focus: bool) -> Option<WebviewWindow> {
+    fn build_hud_window_sync(app: &AppHandle, show_now: bool, focus: bool) -> Option<WebviewWindow> {
+        let _guard = WIN_BUILD_LOCK.lock().ok();
         if let Some(win) = app.get_webview_window("hud") {
-            if show_now {
-                let was_visible = win.is_visible().unwrap_or(false);
-                position_hud_bottom_center(app, &win);
-                let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
-                if !was_visible {
-                    let _ = win.emit("koko://hud-shown", json!({}));
-                }
-                let _ = win.show();
-                if focus {
-                    let _ = win.set_focus();
-                }
-            }
             return Some(win);
         }
-        let (wx, wy, ww, wh, _scale) = work_area_logical(app);
+        let (wx, wy, ww, wh, _scale) = active_monitor_work_area(app);
         let x = wx + (ww - HUD_W) * 0.5;
-        let y = wy + wh - HUD_H - 18.0;
+        let y = wy + wh - HUD_H - 14.0;
 
-        let mut builder = WebviewWindowBuilder::new(
+        let builder = WebviewWindowBuilder::new(
             app,
             "hud",
             WebviewUrl::App("index.html#hud".into()),
@@ -164,49 +284,63 @@ pub mod desktop {
         .resizable(false)
         .shadow(false)
         .visible(show_now)
-        .focused(show_now && focus)
-        .additional_browser_args("--autoplay-policy=no-user-gesture-required")
-        .on_permission_request(|_, kind| match kind {
-            PermissionKind::Microphone | PermissionKind::Autoplay | PermissionKind::ClipboardRead => {
-                PermissionResponse::Allow
-            }
-            _ => PermissionResponse::Default,
-        });
-        if let Some(icon) = hd_icon() {
-            builder = builder.icon(icon).ok()?;
-        }
-        let win = builder.build().ok()?;
+        .focused(show_now && focus);
+        let win = build_window_logged(builder, "hud")?;
         let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
-        if show_now {
-            let _ = win.show();
-            if focus {
-                let _ = win.set_focus();
-            }
-        }
+        log::info("win", format!("created hud window (visible={show_now})"));
         Some(win)
     }
 
-    fn card_slot_position(app: &AppHandle, slot: usize, anchor: Option<&HitRect>) -> (f64, f64) {
-        let (wx, wy, ww, wh, _scale) = work_area_logical(app);
-        if slot == 0 {
-            if let Some(a) = anchor {
-                let prefer_right = a.x + a.w + 18.0;
-                if prefer_right + CARD_W + 16.0 <= wx + ww {
-                    return (
-                        prefer_right,
-                        (a.y).clamp(wy + 18.0, (wy + wh - CARD_DEFAULT_H - 180.0).max(wy + 18.0)),
-                    );
-                }
+    async fn summon_hud_safe(app: AppHandle, cmd: Option<String>, focus: bool) {
+        let win = if let Some(existing) = app.get_webview_window("hud") {
+            let was_visible = existing.is_visible().unwrap_or(false);
+            position_hud_bottom_center(&app, &existing);
+            let _ = existing.set_background_color(Some(Color(0, 0, 0, 0)));
+            if !was_visible {
+                let _ = existing.emit("koko://hud-shown", json!({}));
             }
-            return (wx + 22.0, wy + 22.0);
+            let _ = existing.show();
+            if focus {
+                let _ = existing.set_focus();
+            }
+            Some(existing)
+        } else {
+            let app_c = app.clone();
+            tokio::task::spawn_blocking(move || build_hud_window_sync(&app_c, true, focus))
+                .await
+                .ok()
+                .flatten()
+        };
+        if let (Some(w), Some(action)) = (win, cmd) {
+            let _ = w.emit("koko://hud-cmd", json!({ "action": action }));
         }
-        if slot == 1 {
-            return ((wx + ww - CARD_W - 22.0).max(wx + 22.0), wy + 22.0);
-        }
-        (wx + 22.0, (wy + wh - CARD_DEFAULT_H - 180.0).max(wy + 290.0))
     }
 
-    fn show_deck_windows(app: &AppHandle, _state: &Arc<AppState>, deck: Value) {
+    /// Computes clean right-column stacked position for card `slot` using measured heights.
+    fn compute_card_position(app: &AppHandle, state: &AppState, slot: usize) -> (f64, f64) {
+        let (wx, wy, ww, wh, _scale) = active_monitor_work_area(app);
+        let heights = state.card_heights.lock().map(|h| *h).unwrap_or([CARD_DEFAULT_H; 3]);
+        let mut y = wy + 22.0;
+        for s in 0..slot {
+            y += heights[s].clamp(120.0, 420.0) + CARD_GAP;
+        }
+        let max_y = (wy + wh - HUD_H - 150.0).max(wy + 22.0);
+        let x = (wx + ww - CARD_W - 22.0).max(wx + 22.0);
+        (x, y.min(max_y))
+    }
+
+    fn reflow_cards(app: &AppHandle, state: &AppState) {
+        for slot in 0..3 {
+            if let Some(win) = app.get_webview_window(&format!("card-{slot}")) {
+                if win.is_visible().unwrap_or(false) {
+                    let (cx, cy) = compute_card_position(app, state, slot);
+                    let _ = win.set_position(LogicalPosition::new(cx, cy));
+                }
+            }
+        }
+    }
+
+    async fn show_deck_windows_safe(app: AppHandle, state: Arc<AppState>, deck: Value) {
         let cards = deck["cards"].as_array().cloned().unwrap_or_default();
         let total = cards.len().min(3);
         let deck_id = deck["id"]
@@ -215,14 +349,15 @@ pub mod desktop {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let checked = deck["checked_by_code"].as_bool().unwrap_or(false);
         let source = deck["source"].as_str().unwrap_or("gemini").to_string();
-        let anchor: Option<HitRect> = deck
-            .get("anchorRect")
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+        if let Ok(mut h) = state.card_heights.lock() {
+            *h = [CARD_DEFAULT_H; 3];
+        }
 
         for slot in 0..3 {
             let label = format!("card-{slot}");
             if slot < total {
-                let (cx, cy) = card_slot_position(app, slot, anchor.as_ref());
+                let (cx, cy) = compute_card_position(&app, &state, slot);
                 let payload = json!({
                     "deck_id": deck_id,
                     "slot": slot,
@@ -233,30 +368,39 @@ pub mod desktop {
                 });
                 let win = if let Some(existing) = app.get_webview_window(&label) {
                     let _ = existing.set_position(LogicalPosition::new(cx, cy));
-                    let _ = existing.show();
                     Some(existing)
                 } else {
-                    let url = format!("index.html#card?slot={slot}");
-                    let mut builder = WebviewWindowBuilder::new(
-                        app,
-                        &label,
-                        WebviewUrl::App(url.into()),
-                    )
-                    .title(format!("koko card {}", slot + 1))
-                    .inner_size(CARD_W, CARD_DEFAULT_H)
-                    .position(cx, cy)
-                    .transparent(true)
-                    .decorations(false)
-                    .always_on_top(true)
-                    .skip_taskbar(true)
-                    .resizable(false)
-                    .shadow(false)
-                    .visible(true)
-                    .focused(false);
-                    if let Some(icon) = hd_icon() {
-                        builder = builder.icon(icon).ok().unwrap_or_else(|| unreachable!());
-                    }
-                    builder.build().ok()
+                    let app_c = app.clone();
+                    let label_c = label.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _guard = WIN_BUILD_LOCK.lock().ok();
+                        if let Some(w) = app_c.get_webview_window(&label_c) {
+                            return Some(w);
+                        }
+                        let url = format!("index.html#card?slot={slot}");
+                        let builder = WebviewWindowBuilder::new(
+                            &app_c,
+                            &label_c,
+                            WebviewUrl::App(url.into()),
+                        )
+                        .title(format!("koko card {}", slot + 1))
+                        .inner_size(CARD_W, CARD_DEFAULT_H)
+                        .position(cx, cy)
+                        .transparent(true)
+                        .decorations(false)
+                        .always_on_top(true)
+                        .skip_taskbar(true)
+                        .resizable(false)
+                        .shadow(false)
+                        .visible(true)
+                        .focused(false);
+                        let w = build_window_logged(builder, &label_c)?;
+                        let _ = w.set_background_color(Some(Color(0, 0, 0, 0)));
+                        Some(w)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                 };
                 if let Some(w) = win {
                     let _ = w.set_background_color(Some(Color(0, 0, 0, 0)));
@@ -267,6 +411,7 @@ pub mod desktop {
                 let _ = existing.hide();
             }
         }
+        reflow_cards(&app, &state);
     }
 
     fn hide_all_cards(app: &AppHandle, state: &Arc<AppState>) {
@@ -280,46 +425,53 @@ pub mod desktop {
         }
     }
 
-    fn ensure_lasso_window(app: &AppHandle) -> Option<WebviewWindow> {
-        let fit = |w: &WebviewWindow| {
-            if let Ok(Some(mon)) = app.primary_monitor() {
-                let work = mon.work_area();
-                let _ = w.set_position(PhysicalPosition::new(work.position.x, work.position.y));
-                let _ = w.set_size(PhysicalSize::new(work.size.width, work.size.height));
-            }
-        };
-        if let Some(win) = app.get_webview_window("lasso") {
-            fit(&win);
-            return Some(win);
-        }
-        let mut builder = WebviewWindowBuilder::new(
-            app,
-            "lasso",
-            WebviewUrl::App("index.html#lasso".into()),
-        )
-        .title("koko lasso")
-        .transparent(true)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .shadow(false)
-        .visible(false)
-        .focused(false);
-        if let Some(icon) = hd_icon() {
-            builder = builder.icon(icon).ok()?;
-        }
-        let win = builder.build().ok()?;
-        let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
-        fit(&win);
-        Some(win)
+    fn fit_lasso_to_active_monitor(app: &AppHandle, win: &WebviewWindow) {
+        let (wx, wy, ww, wh, scale) = active_monitor_work_area(app);
+        let _ = win.set_position(PhysicalPosition::new((wx * scale) as i32, (wy * scale) as i32));
+        let _ = win.set_size(PhysicalSize::new((ww * scale) as u32, (wh * scale) as u32));
     }
 
-    fn open_lasso_picker(app: &AppHandle, state: &Arc<AppState>) {
+    async fn ensure_lasso_window_safe(app: AppHandle) -> Option<WebviewWindow> {
+        if let Some(win) = app.get_webview_window("lasso") {
+            fit_lasso_to_active_monitor(&app, &win);
+            return Some(win);
+        }
+        let app_c = app.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = WIN_BUILD_LOCK.lock().ok();
+            if let Some(w) = app_c.get_webview_window("lasso") {
+                fit_lasso_to_active_monitor(&app_c, &w);
+                return Some(w);
+            }
+            let builder = WebviewWindowBuilder::new(
+                &app_c,
+                "lasso",
+                WebviewUrl::App("index.html#lasso".into()),
+            )
+            .title("koko lasso")
+            .transparent(true)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .visible(false)
+            .focused(false);
+            let win = build_window_logged(builder, "lasso")?;
+            let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
+            fit_lasso_to_active_monitor(&app_c, &win);
+            Some(win)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn open_lasso_picker_safe(app: AppHandle, state: Arc<AppState>) {
         if let Ok(mut m) = state.lasso_mode.lock() {
             *m = "lasso".into();
         }
-        if let Some(win) = ensure_lasso_window(app) {
+        if let Some(win) = ensure_lasso_window_safe(app).await {
             let _ = win.set_ignore_cursor_events(false);
             let _ = win.emit("koko://lasso-mode", json!({ "mode": "lasso" }));
             let _ = win.show();
@@ -327,51 +479,39 @@ pub mod desktop {
         }
     }
 
-    fn show_annotation_layer(app: &AppHandle, state: &Arc<AppState>, payload: Value) {
+    async fn show_annotation_layer_safe(app: AppHandle, state: Arc<AppState>, payload: Value) {
         let ttl_sec = payload["ttl_sec"].as_u64().unwrap_or(12).clamp(2, 60);
         let batch_id = payload["batch_id"].as_u64().unwrap_or_else(now_epoch_ms);
         if let Ok(mut m) = state.lasso_mode.lock() {
             *m = "annotate".into();
         }
-        if let Some(win) = ensure_lasso_window(app) {
+        if let Some(win) = ensure_lasso_window_safe(app.clone()).await {
             let _ = win.set_ignore_cursor_events(true);
             let _ = win.emit("koko://lasso-mode", json!({ "mode": "annotate" }));
             let _ = win.emit("koko://annotations", payload);
             let _ = win.show();
         }
-        let app_c = app.clone();
-        let st_c = state.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(ttl_sec)).await;
-            let same_batch = st_c
-                .annotations
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().and_then(|v| v["batch_id"].as_u64()))
-                == Some(batch_id);
-            let in_annotate = st_c
-                .lasso_mode
-                .lock()
-                .map(|m| *m == "annotate")
-                .unwrap_or(false);
-            if same_batch && in_annotate {
-                if let Ok(mut g) = st_c.annotations.lock() {
-                    *g = None;
-                }
-                if let Ok(mut m) = st_c.lasso_mode.lock() {
-                    *m = "idle".into();
-                }
-                if let Some(win) = app_c.get_webview_window("lasso") {
-                    let _ = win.hide();
-                }
+        tokio::time::sleep(std::time::Duration::from_secs(ttl_sec)).await;
+        let same_batch = state
+            .annotations
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|v| v["batch_id"].as_u64()))
+            == Some(batch_id);
+        let in_annotate = state
+            .lasso_mode
+            .lock()
+            .map(|m| *m == "annotate")
+            .unwrap_or(false);
+        if same_batch && in_annotate {
+            if let Ok(mut g) = state.annotations.lock() {
+                *g = None;
             }
-        });
-    }
-
-    fn summon_hud_and_cmd(app: &AppHandle, cmd: Option<&str>, focus: bool) {
-        if let Some(win) = ensure_hud_window(app, true, focus) {
-            if let Some(action) = cmd {
-                let _ = win.emit("koko://hud-cmd", json!({ "action": action }));
+            if let Ok(mut m) = state.lasso_mode.lock() {
+                *m = "idle".into();
+            }
+            if let Some(win) = app.get_webview_window("lasso") {
+                let _ = win.hide();
             }
         }
     }
@@ -380,20 +520,28 @@ pub mod desktop {
         let _ = app.emit("koko://wake-status", st);
     }
 
-    /// Starts/stops the native wake-word listener so it matches current settings.
+    /// Starts, restarts (if mic/sensitivity changed), or stops the offline Zipformer wake engine.
     fn apply_wake(app: &AppHandle) {
-        let Some(state) = app.try_state::<Arc<AppState>>() else { return };
-        let (enabled, done) = state
+        let Some(state) = app.try_state::<Arc<AppState>>() else {
+            return;
+        };
+        let (enabled, done, mic_device, sensitivity) = state
             .settings
             .lock()
-            .map(|s| (s.wake_word_enabled, s.onboarding_complete))
-            .unwrap_or((false, false));
+            .map(|s| {
+                (
+                    s.wake_word_enabled,
+                    s.onboarding_complete,
+                    s.mic_device.clone(),
+                    s.wake_sensitivity.clone(),
+                )
+            })
+            .unwrap_or((false, false, String::new(), "balanced".into()));
         let desired = WAKE_TEST.load(Ordering::SeqCst) || (enabled && done);
-        let running = WAKE_ON.load(Ordering::SeqCst);
-        if desired == running {
-            return;
-        }
-        WAKE_ON.store(desired, Ordering::SeqCst);
+        let cfg = WakeConfig {
+            mic_device,
+            sensitivity,
+        };
         let status_app = app.clone();
         let status_cb: Arc<dyn Fn(&wake::WakeStatus) + Send + Sync> =
             Arc::new(move |st| emit_wake_status(&status_app, st));
@@ -401,76 +549,132 @@ pub mod desktop {
             wake::shutdown(&*status_cb);
             return;
         }
+        if wake::is_running_with(&cfg) {
+            return;
+        }
         let a = app.clone();
-        let heard: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text: String| {
-            let _ = a.emit("koko://wake-heard", json!({ "text": text }));
-            let Some(st) = a.try_state::<Arc<AppState>>() else { return };
+        let heard: Arc<dyn Fn(wake::Detection) + Send + Sync> = Arc::new(move |det| {
+            let _ = a.emit(
+                "koko://wake-heard",
+                json!({
+                    "kind": match det.kind { WakeKind::Start => "start", WakeKind::Stop => "stop" },
+                    "text": det.phrase,
+                    "score": det.score,
+                }),
+            );
+            let Some(st) = a.try_state::<Arc<AppState>>() else {
+                return;
+            };
+            if WAKE_TEST.load(Ordering::SeqCst) {
+                return;
+            }
             let done = st.settings.lock().map(|g| g.onboarding_complete).unwrap_or(false);
+            if !done {
+                return;
+            }
             let live_on = st.live_tx.lock().map(|g| g.is_some()).unwrap_or(false);
-            if done && !live_on && !WAKE_TEST.load(Ordering::SeqCst) {
-                summon_hud_and_cmd(&a, Some("wake"), true);
+            let app_spawn = a.clone();
+            match det.kind {
+                WakeKind::Start if !live_on => {
+                    tauri::async_runtime::spawn(async move {
+                        summon_hud_safe(app_spawn, Some("wake".into()), true).await;
+                    });
+                }
+                WakeKind::Stop if live_on => {
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(w) = app_spawn.get_webview_window("hud") {
+                            let _ = w.emit("koko://hud-cmd", json!({ "action": "dismiss" }));
+                        }
+                    });
+                }
+                _ => {}
             }
         });
-        wake::start(heard, status_cb);
+        let lvl_app = app.clone();
+        let on_level: Arc<dyn Fn(f32) + Send + Sync> = Arc::new(move |lvl| {
+            let _ = lvl_app.emit("koko://wake-level", json!({ "level": lvl }));
+        });
+        wake::start(cfg, heard, status_cb, on_level);
     }
 
-    #[tauri::command]
-    fn minimize_settings_window(app: AppHandle) {
-        if let Some(w) = app.get_webview_window("settings") {
-            let _ = w.minimize();
-        }
-    }
-
-    /// Closing setup before it is finished quits koko (nothing useful runs yet); closing Settings
-    /// afterwards just tucks the window away.
-    #[tauri::command]
-    fn close_settings_window(app: AppHandle, state: State<'_, Arc<AppState>>) {
-        let done = state.settings.lock().map(|g| g.onboarding_complete).unwrap_or(false);
-        if done {
-            if let Some(w) = app.get_webview_window("settings") {
-                let _ = w.hide();
-            }
-        } else {
-            shutdown_all_and_exit(&app, state.inner().clone());
-        }
-    }
-
-    #[tauri::command]
-    fn get_wake_status() -> wake::WakeStatus {
-        wake::status()
-    }
-
-    #[tauri::command]
-    fn wake_test(app: AppHandle, on: bool) {
-        WAKE_TEST.store(on, Ordering::SeqCst);
-        apply_wake(&app);
+    /// Single zero-idle-CPU global cursor gaze emitter (sleeps 180ms when hidden, 50ms when visible).
+    fn spawn_cursor_gaze_thread(app: AppHandle) {
+        std::thread::Builder::new()
+            .name("koko-gaze".into())
+            .spawn(move || {
+                let mut last_x = -9999i32;
+                let mut last_y = -9999i32;
+                loop {
+                    let hud_vis = app
+                        .get_webview_window("hud")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    let set_vis = app
+                        .get_webview_window("settings")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if !hud_vis && !set_vis {
+                        std::thread::sleep(std::time::Duration::from_millis(180));
+                        continue;
+                    }
+                    if let Some((cx, cy)) = system_ctl::get_cursor_pos() {
+                        if (cx - last_x).abs() > 3 || (cy - last_y).abs() > 3 {
+                            last_x = cx;
+                            last_y = cy;
+                            if hud_vis {
+                                if let Some(w) = app.get_webview_window("hud") {
+                                    let scale = w.scale_factor().unwrap_or(1.0).max(0.5);
+                                    if let Ok(pos) = w.outer_position() {
+                                        let lx = (cx - pos.x) as f64 / scale;
+                                        let ly = (cy - pos.y) as f64 / scale;
+                                        let _ = w.emit("koko://cursor-gaze", json!({ "x": lx, "y": ly }));
+                                    }
+                                }
+                            }
+                            if set_vis {
+                                if let Some(w) = app.get_webview_window("settings") {
+                                    let scale = w.scale_factor().unwrap_or(1.0).max(0.5);
+                                    if let Ok(pos) = w.outer_position() {
+                                        let lx = (cx - pos.x) as f64 / scale;
+                                        let ly = (cy - pos.y) as f64 / scale;
+                                        let _ = w.emit("koko://cursor-gaze", json!({ "x": lx, "y": ly }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            })
+            .ok();
     }
 
     fn trigger_selection_quick(app: AppHandle) {
         std::thread::spawn(move || {
-            // Wait ~80ms so user finishes releasing Shift+E before Ctrl+C
             std::thread::sleep(std::time::Duration::from_millis(80));
             let _ = system_ctl::perform_input(&InputAction::Hotkey {
                 keys: vec!["ctrl".into(), "c".into()],
             });
             std::thread::sleep(std::time::Duration::from_millis(95));
             let text = system_ctl::clipboard_read(2400).unwrap_or_default();
-            if let Some(win) = ensure_hud_window(&app, true, true) {
-                let _ = win.emit(
-                    "koko://selection-quick",
-                    json!({ "text": text.trim() }),
-                );
-            }
+            tauri::async_runtime::spawn(async move {
+                summon_hud_safe(app.clone(), None, true).await;
+                if let Some(win) = app.get_webview_window("hud") {
+                    let _ = win.emit("koko://selection-quick", json!({ "text": text.trim() }));
+                }
+            });
         });
     }
 
     fn shutdown_all_and_exit(app: &AppHandle, state: Arc<AppState>) {
+        log::info("app", "shutting down koko cleanly");
+        wake::stop();
         live::stop_live_session(&state);
         agy::shutdown_daemon_now(&state);
         app.exit(0);
     }
 
-    // ── Async Tauri IPC Commands (ZERO UI-thread blocking!) ───────────────────
+    // ── Async Tauri IPC Commands (ZERO UI-thread blocking or deadlocks!) ─────
 
     #[tauri::command]
     fn get_settings(state: State<'_, Arc<AppState>>) -> AppSettings {
@@ -530,12 +734,62 @@ pub mod desktop {
         }
         let _ = app.emit("koko://settings", settings);
         WAKE_TEST.store(false, Ordering::SeqCst);
+        wake::set_level_streaming(false);
         apply_wake(&app);
         if let Some(sw) = app.get_webview_window("settings") {
+            let (w, h) = settings_dims_for(false);
+            let _ = sw.set_size(LogicalSize::new(w, h));
+            let _ = sw.center();
             let _ = sw.hide();
         }
-        // Silent by design: koko lives in the tray until you say "Hey koko" or press Ctrl+Alt+K.
+        log::info("app", "onboarding complete — koko waiting silently in tray");
         Ok(())
+    }
+
+    #[tauri::command]
+    fn list_audio_inputs() -> Vec<wake::AudioInputInfo> {
+        wake::list_audio_inputs()
+    }
+
+    #[tauri::command]
+    fn get_wake_status() -> wake::WakeStatus {
+        wake::status()
+    }
+
+    #[tauri::command]
+    fn wake_test(app: AppHandle, on: bool) {
+        WAKE_TEST.store(on, Ordering::SeqCst);
+        wake::set_level_streaming(on);
+        apply_wake(&app);
+    }
+
+    #[tauri::command]
+    fn set_wake_level_stream(enabled: bool) {
+        wake::set_level_streaming(enabled);
+    }
+
+    #[tauri::command]
+    async fn set_settings_window_mode(app: AppHandle, wizard: bool) {
+        open_settings_safe(app, Some(wizard)).await;
+    }
+
+    #[tauri::command]
+    fn minimize_settings_window(app: AppHandle) {
+        if let Some(w) = app.get_webview_window("settings") {
+            let _ = w.minimize();
+        }
+    }
+
+    #[tauri::command]
+    fn close_settings_window(app: AppHandle, state: State<'_, Arc<AppState>>) {
+        let done = state.settings.lock().map(|g| g.onboarding_complete).unwrap_or(false);
+        if done {
+            if let Some(w) = app.get_webview_window("settings") {
+                let _ = w.hide();
+            }
+        } else {
+            shutdown_all_and_exit(&app, state.inner().clone());
+        }
     }
 
     #[tauri::command]
@@ -589,6 +843,45 @@ pub mod desktop {
     }
 
     #[tauri::command]
+    async fn open_log_folder() -> Result<(), String> {
+        tokio::task::spawn_blocking(|| system_ctl::open_folder_external(&data_dir()))
+            .await
+            .map_err(|e| format!("open_log_folder join error: {e}"))?
+    }
+
+    #[tauri::command]
+    async fn get_diagnostics(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+        let has_key = tokio::task::spawn_blocking(|| keyring::get_api_key().is_some())
+            .await
+            .unwrap_or(false);
+        let wake_st = wake::status();
+        let model_dir = wake::model::find_installed_model()
+            .map(|m| m.dir.to_string_lossy().to_string());
+        let bridge_ok = tokio::net::TcpStream::connect(("127.0.0.1", BRIDGE_PORT))
+            .await
+            .is_ok();
+        let recent_logs = log::recent_lines(40);
+        let backend = state
+            .settings
+            .lock()
+            .map(|s| s.ai_backend.clone())
+            .unwrap_or_else(|_| "auto".into());
+        Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "backend": backend,
+            "has_api_key": has_key,
+            "wake": wake_st,
+            "model_dir": model_dir,
+            "bridge_port": BRIDGE_PORT,
+            "bridge_ok": bridge_ok,
+            "data_dir": data_dir().to_string_lossy(),
+            "log_path": log::log_path().to_string_lossy(),
+            "hotkeys": ["Ctrl+Alt+K", "Ctrl+Shift+K", "Ctrl+Shift+E", "Ctrl+Shift+Q"],
+            "recent_logs": recent_logs,
+        }))
+    }
+
+    #[tauri::command]
     fn get_usage(state: State<'_, Arc<AppState>>) -> TokenLedger {
         state.ledger.lock().map(|l| l.clone()).unwrap_or_default()
     }
@@ -636,17 +929,18 @@ pub mod desktop {
     }
 
     #[tauri::command]
-    fn open_settings_window(app: AppHandle) {
-        ensure_settings_window(&app);
+    async fn open_settings_window(app: AppHandle) {
+        open_settings_safe(app, None).await;
     }
 
     #[tauri::command]
-    fn summon_hud(
+    async fn summon_hud(
         app: AppHandle,
         start_live: Option<bool>,
         initial_prompt: Option<String>,
     ) {
-        if let Some(win) = ensure_hud_window(&app, true, true) {
+        summon_hud_safe(app.clone(), None, true).await;
+        if let Some(win) = app.get_webview_window("hud") {
             if start_live == Some(true) {
                 let _ = win.emit(
                     "koko://hud-cmd",
@@ -661,6 +955,7 @@ pub mod desktop {
     #[tauri::command]
     fn dismiss_hud(app: AppHandle, state: State<'_, Arc<AppState>>) {
         live::stop_live_session(&state);
+        wake::set_phase(wake::WakePhase::Standby);
         hide_all_cards(&app, &state);
         if let Ok(mut g) = state.annotations.lock() {
             *g = None;
@@ -678,8 +973,8 @@ pub mod desktop {
     }
 
     #[tauri::command]
-    fn begin_lasso(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Value, String> {
-        open_lasso_picker(&app, &state);
+    async fn begin_lasso(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+        open_lasso_picker_safe(app, state.inner().clone()).await;
         Ok(json!({ "ok": true }))
     }
 
@@ -699,23 +994,16 @@ pub mod desktop {
         state: State<'_, Arc<AppState>>,
         rect: Option<HitRect>,
     ) -> Result<LastCapture, String> {
-        // Compute physical screen rect BEFORE hiding lasso
         let physical_rect = rect.as_ref().map(|r| {
-            let (_, _, _, _, scale) = work_area_logical(&app);
-            if let Ok(Some(mon)) = app.primary_monitor() {
-                let work = mon.work_area();
-                HitRect {
-                    x: work.position.x as f64 + r.x * scale,
-                    y: work.position.y as f64 + r.y * scale,
-                    w: r.w * scale,
-                    h: r.h * scale,
-                }
-            } else {
-                r.clone()
+            let (wx, wy, _, _, scale) = active_monitor_work_area(&app);
+            HitRect {
+                x: (wx + r.x) * scale,
+                y: (wy + r.y) * scale,
+                w: r.w * scale,
+                h: r.h * scale,
             }
         });
 
-        // Hide lasso FIRST so the vermilion marquee rectangle never appears in the captured JPEG!
         if let Ok(mut m) = state.lasso_mode.lock() {
             *m = "idle".into();
         }
@@ -744,7 +1032,6 @@ pub mod desktop {
             *g = Some(saved.clone());
         }
 
-        // If Live Voice is active, inject cropped image + prompt right into the live session!
         let injected_live = state
             .live_tx
             .lock()
@@ -760,7 +1047,8 @@ pub mod desktop {
             .unwrap_or(false);
 
         if !injected_live {
-            if let Some(hud) = ensure_hud_window(&app, true, true) {
+            summon_hud_safe(app.clone(), None, true).await;
+            if let Some(hud) = app.get_webview_window("hud") {
                 let _ = hud.emit("koko://lasso-captured", json!({ "rect": rect }));
             }
         }
@@ -819,13 +1107,14 @@ pub mod desktop {
         if let Ok(mut d) = state.active_deck.lock() {
             *d = Some(resp.deck.clone());
         }
-        show_deck_windows(&app, &state, resp.deck.clone());
+        show_deck_windows_safe(app, state.inner().clone(), resp.deck.clone()).await;
         Ok(resp)
     }
 
     #[tauri::command]
     fn live_stop(state: State<'_, Arc<AppState>>) {
         live::stop_live_session(&state);
+        wake::set_phase(wake::WakePhase::Standby);
     }
 
     #[tauri::command]
@@ -844,11 +1133,17 @@ pub mod desktop {
     }
 
     #[tauri::command]
-    fn resize_card_window(app: AppHandle, slot: usize, height: f64) {
+    fn resize_card_window(app: AppHandle, state: State<'_, Arc<AppState>>, slot: usize, height: f64) {
+        let clamped = height.clamp(110.0, 440.0);
+        if slot < 3 {
+            if let Ok(mut h) = state.card_heights.lock() {
+                h[slot] = clamped;
+            }
+        }
         if let Some(win) = app.get_webview_window(&format!("card-{slot}")) {
-            let clamped = height.clamp(120.0, 460.0);
             let _ = win.set_size(LogicalSize::new(CARD_W, clamped));
         }
+        reflow_cards(&app, &state);
     }
 
     #[tauri::command]
@@ -860,7 +1155,11 @@ pub mod desktop {
 
     #[tauri::command]
     fn get_lasso_state(state: State<'_, Arc<AppState>>) -> Value {
-        let mode = state.lasso_mode.lock().map(|m| m.clone()).unwrap_or_else(|_| "idle".into());
+        let mode = state
+            .lasso_mode
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_else(|_| "idle".into());
         let annotations = state.annotations.lock().ok().and_then(|g| g.clone());
         json!({ "mode": mode, "annotations": annotations })
     }
@@ -908,9 +1207,11 @@ pub mod desktop {
     }
 
     pub fn run() {
+        log::init();
         std::panic::set_hook(Box::new(|info| {
-            let log_path = crate::state::data_dir().join("crash.log");
-            let _ = std::fs::write(&log_path, format!("koko panic: {info}\n"));
+            log::err("panic", format!("{info}"));
+            let crash = data_dir().join("crash.log");
+            let _ = std::fs::write(&crash, format!("koko panic: {info}\n"));
         }));
 
         let token = load_or_create_token();
@@ -918,16 +1219,22 @@ pub mod desktop {
 
         let setup_state = state.clone();
         tauri::Builder::default()
-            .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-                let done = app
-                    .try_state::<Arc<AppState>>()
-                    .and_then(|s| s.settings.lock().ok().map(|g| g.onboarding_complete))
-                    .unwrap_or(false);
-                if done {
-                    summon_hud_and_cmd(app, None, true);
-                } else {
-                    ensure_settings_window(app);
-                }
+            .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+                let app_c = app.clone();
+                let from_installer = argv.iter().any(|a| a == "--from-installer");
+                tauri::async_runtime::spawn(async move {
+                    let done = app_c
+                        .try_state::<Arc<AppState>>()
+                        .and_then(|s| s.settings.lock().ok().map(|g| g.onboarding_complete))
+                        .unwrap_or(false);
+                    if !done {
+                        open_settings_safe(app_c, Some(true)).await;
+                    } else if from_installer {
+                        open_settings_safe(app_c, Some(false)).await;
+                    } else {
+                        summon_hud_safe(app_c, None, true).await;
+                    }
+                });
             }))
             .plugin(
                 tauri_plugin_global_shortcut::Builder::new()
@@ -944,18 +1251,26 @@ pub mod desktop {
                                 }
                             }
                             Code::KeyK => {
-                                // Distinguish Ctrl+Alt+K (Summon HUD & Live) vs Ctrl+Shift+K (Highlight/Lasso)!
+                                let app_c = app.clone();
                                 if shortcut.mods.contains(Modifiers::ALT) {
-                                    summon_hud_and_cmd(app, Some("toggle_live"), true);
+                                    tauri::async_runtime::spawn(async move {
+                                        summon_hud_safe(app_c, Some("toggle_live".into()), true).await;
+                                    });
                                 } else if let Some(st) = app.try_state::<Arc<AppState>>() {
-                                    open_lasso_picker(app, &st);
+                                    let st_c = st.inner().clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        open_lasso_picker_safe(app_c, st_c).await;
+                                    });
                                 }
                             }
                             Code::KeyE => {
                                 trigger_selection_quick(app.clone());
                             }
                             Code::KeyL => {
-                                summon_hud_and_cmd(app, Some("toggle_live"), true);
+                                let app_c = app.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    summon_hud_safe(app_c, Some("toggle_live".into()), true).await;
+                                });
                             }
                             Code::Escape => {
                                 if let Some(st) = app.try_state::<Arc<AppState>>() {
@@ -975,7 +1290,6 @@ pub mod desktop {
             .setup(move |app| {
                 let handle = app.handle().clone();
 
-                // Register event emitter & decoupled multi-window action callback
                 if let Ok(mut em) = setup_state.emitter.lock() {
                     let h = handle.clone();
                     *em = Some(Arc::new(move |ev, payload| {
@@ -985,17 +1299,37 @@ pub mod desktop {
                 if let Ok(mut wa) = setup_state.window_action.lock() {
                     let h = handle.clone();
                     let st = setup_state.clone();
-                    *wa = Some(Arc::new(move |action, payload| match action {
-                        "show_deck" => show_deck_windows(&h, &st, payload),
-                        "hide_cards" => hide_all_cards(&h, &st),
-                        "show_annotations" => show_annotation_layer(&h, &st, payload),
-                        "open_lasso" => open_lasso_picker(&h, &st),
-                        "summon_hud" => summon_hud_and_cmd(&h, None, true),
-                        _ => {}
+                    *wa = Some(Arc::new(move |action, payload| {
+                        let h2 = h.clone();
+                        let st2 = st.clone();
+                        match action {
+                            "show_deck" => {
+                                tauri::async_runtime::spawn(async move {
+                                    show_deck_windows_safe(h2, st2, payload).await;
+                                });
+                            }
+                            "hide_cards" => hide_all_cards(&h, &st),
+                            "show_annotations" => {
+                                tauri::async_runtime::spawn(async move {
+                                    show_annotation_layer_safe(h2, st2, payload).await;
+                                });
+                            }
+                            "open_lasso" => {
+                                tauri::async_runtime::spawn(async move {
+                                    open_lasso_picker_safe(h2, st2).await;
+                                });
+                            }
+                            "summon_hud" => {
+                                tauri::async_runtime::spawn(async move {
+                                    summon_hud_safe(h2, None, true).await;
+                                });
+                            }
+                            _ => {}
+                        }
                     }));
                 }
 
-                // Build crisp System Tray (left-click toggles HUD / Settings, right-click opens menu)
+                // System Tray (all actions spawn async to avoid WebView2 UI-thread deadlocks!)
                 let talk_i = MenuItem::with_id(app, "talk", "Talk to koko (Ctrl+Alt+K)", true, None::<&str>)?;
                 let lasso_i = MenuItem::with_id(app, "lasso", "Circle screen (Ctrl+Shift+K)", true, None::<&str>)?;
                 let sel_i = MenuItem::with_id(app, "selection", "Explain selection (Ctrl+Shift+E)", true, None::<&str>)?;
@@ -1007,7 +1341,7 @@ pub mod desktop {
                 let mut tray_builder = TrayIconBuilder::new()
                     .menu(&menu)
                     .show_menu_on_left_click(false)
-                    .tooltip("koko — Ctrl+Alt+K Talk · Ctrl+Shift+K Circle · Ctrl+Shift+E Selection")
+                    .tooltip("koko — Say \"Hey koko\" · Ctrl+Alt+K Talk · Ctrl+Shift+K Circle")
                     .on_tray_icon_event(move |tray, ev| {
                         if let TrayIconEvent::Click {
                             button: MouseButton::Left,
@@ -1015,38 +1349,55 @@ pub mod desktop {
                             ..
                         } = ev
                         {
-                            let app = tray.app_handle();
-                            let done = app
-                                .try_state::<Arc<AppState>>()
-                                .and_then(|s| s.settings.lock().ok().map(|g| g.onboarding_complete))
-                                .unwrap_or(false);
-                            if !done {
-                                ensure_settings_window(app);
-                            } else {
-                                let visible = app
-                                    .get_webview_window("hud")
-                                    .and_then(|w| w.is_visible().ok())
+                            let app_c = tray.app_handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                let done = app_c
+                                    .try_state::<Arc<AppState>>()
+                                    .and_then(|s| s.settings.lock().ok().map(|g| g.onboarding_complete))
                                     .unwrap_or(false);
-                                if visible {
-                                    if let Some(st) = app.try_state::<Arc<AppState>>() {
-                                        live::stop_live_session(&st);
-                                        hide_all_cards(app, &st);
-                                    }
-                                    if let Some(w) = app.get_webview_window("hud") {
-                                        let _ = w.hide();
-                                    }
+                                if !done {
+                                    open_settings_safe(app_c, Some(true)).await;
                                 } else {
-                                    summon_hud_and_cmd(app, None, true);
+                                    let visible = app_c
+                                        .get_webview_window("hud")
+                                        .and_then(|w| w.is_visible().ok())
+                                        .unwrap_or(false);
+                                    if visible {
+                                        if let Some(st) = app_c.try_state::<Arc<AppState>>() {
+                                            live::stop_live_session(&st);
+                                            wake::set_phase(wake::WakePhase::Standby);
+                                            hide_all_cards(&app_c, &st);
+                                        }
+                                        if let Some(w) = app_c.get_webview_window("hud") {
+                                            let _ = w.hide();
+                                        }
+                                    } else {
+                                        summon_hud_safe(app_c, None, true).await;
+                                    }
                                 }
-                            }
+                            });
                         }
                     })
                     .on_menu_event(move |app, ev| match ev.id.as_ref() {
-                        "talk" => summon_hud_and_cmd(app, Some("toggle_live"), true),
-                        "lasso" => open_lasso_picker(app, &menu_state),
+                        "talk" => {
+                            let app_c = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                summon_hud_safe(app_c, Some("toggle_live".into()), true).await;
+                            });
+                        }
+                        "lasso" => {
+                            let app_c = app.clone();
+                            let st_c = menu_state.clone();
+                            tauri::async_runtime::spawn(async move {
+                                open_lasso_picker_safe(app_c, st_c).await;
+                            });
+                        }
                         "selection" => trigger_selection_quick(app.clone()),
                         "settings" => {
-                            ensure_settings_window(app);
+                            let app_c = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                open_settings_safe(app_c, None).await;
+                            });
                         }
                         "quit" => shutdown_all_and_exit(app, menu_state.clone()),
                         _ => {}
@@ -1059,20 +1410,27 @@ pub mod desktop {
                 }
                 tray_builder.build(app)?;
 
-                // Register global shortcuts (disambiguated cleanly by modifiers)
-                let _ = app.global_shortcut().register("CommandOrControl+Alt+K");
-                let _ = app.global_shortcut().register("CommandOrControl+Shift+K");
-                let _ = app.global_shortcut().register("CommandOrControl+Shift+E");
-                let _ = app.global_shortcut().register("CommandOrControl+Shift+L");
-                let _ = app.global_shortcut().register("CommandOrControl+Shift+Q");
+                // Global shortcuts
+                for combo in [
+                    "CommandOrControl+Alt+K",
+                    "CommandOrControl+Shift+K",
+                    "CommandOrControl+Shift+E",
+                    "CommandOrControl+Shift+L",
+                    "CommandOrControl+Shift+Q",
+                ] {
+                    if let Err(e) = app.global_shortcut().register(combo) {
+                        log::warn("hotkey", format!("could not register {combo}: {e}"));
+                    }
+                }
 
-                // Start localhost HTTP MCP + Binary WebSocket Live Audio bridge (`127.0.0.1:47821`)
+                // Start localhost MCP + binary Live WebSocket bridge
                 let bs = setup_state.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = bridge::start_bridge(bs, BRIDGE_PORT).await;
+                    if let Err(e) = bridge::start_bridge(bs, BRIDGE_PORT).await {
+                        log::err("bridge", e);
+                    }
                 });
 
-                // Only pre-warm `agy` CLI daemon if the user explicitly chose Antigravity backend!
                 let (onboarding_done, ai_backend) = setup_state
                     .settings
                     .lock()
@@ -1086,28 +1444,58 @@ pub mod desktop {
                     });
                 }
 
-                // Always start silent: the HUD window exists (so it can appear instantly) but stays hidden.
-                if !onboarding_done {
-                    ensure_settings_window(&handle);
+                // Pre-create BOTH `settings` and `hud` during setup() BEFORE the Win32 event loop
+                // starts -> instant open with ZERO WebView2 creation deadlocks!
+                let args: Vec<String> = std::env::args().collect();
+                let started_minimized = args.iter().any(|a| a == "--minimized");
+                let from_installer = args.iter().any(|a| a == "--from-installer");
+                log::info(
+                    "app",
+                    format!(
+                        "startup flags: onboarding_done={onboarding_done} minimized={started_minimized} from_installer={from_installer}"
+                    ),
+                );
+
+                let show_settings_on_start = !onboarding_done || from_installer;
+                let show_hud_on_start = onboarding_done && !from_installer && !started_minimized;
+
+                build_settings_window_sync(
+                    &handle,
+                    !onboarding_done,
+                    show_settings_on_start,
+                    from_installer && onboarding_done,
+                );
+                build_hud_window_sync(&handle, show_hud_on_start, show_hud_on_start);
+
+                if show_hud_on_start {
+                    if let Some(hud) = handle.get_webview_window("hud") {
+                        let _ = hud.emit("koko://hud-shown", json!({}));
+                    }
                 }
-                ensure_hud_window(&handle, false, false);
+
                 apply_wake(&handle);
+                spawn_cursor_gaze_thread(handle);
 
                 Ok(())
             })
             .invoke_handler(tauri::generate_handler![
                 get_settings,
                 save_settings,
+                complete_onboarding,
+                list_audio_inputs,
                 get_wake_status,
+                wake_test,
+                set_wake_level_stream,
+                set_settings_window_mode,
                 minimize_settings_window,
                 close_settings_window,
-                wake_test,
-                complete_onboarding,
                 save_api_key,
                 has_api_key,
                 verify_api_key,
                 preview_voice,
                 open_external_url,
+                open_log_folder,
+                get_diagnostics,
                 get_usage,
                 get_bridge_info,
                 get_live_ws_url,

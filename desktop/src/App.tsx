@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { SettingsWindow } from './windows/SettingsWindow';
 import { HudWindow } from './windows/HudWindow';
 import { CardWindow } from './windows/CardWindow';
 import { LassoWindow } from './windows/LassoWindow';
 import { VisualStage } from './components/VisualStage';
 import { ScreenAnnotations, type ScreenAnnotation } from './components/ScreenAnnotations';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { DEMO_SCENARIOS, type DemoScenario } from './lib/demoDecks';
 import { isTauri } from './lib/ipc';
 import { DEFAULT_SETTINGS, type AppSettings, type EyeMood } from './lib/schema';
@@ -18,8 +19,8 @@ const PREVIEW_ANNOTATIONS: Record<string, ScreenAnnotation[]> = {
     { kind: 'pin', x: 472, y: 505, label: '30d opt-out' },
   ],
   code: [
-    { kind: 'box', x: 50, y: 318, w: 330, h: 70 },
-    { kind: 'pin', x: 472, y: 352, label: 'Serial await loop' },
+    { kind: 'box', x: 50, y: 348, w: 330, h: 58 },
+    { kind: 'pin', x: 472, y: 377, label: 'Serial await loop' },
     { kind: 'pin', x: 472, y: 450, label: '2,410 ms spike' },
   ],
   budget: [
@@ -53,6 +54,15 @@ function BrowserPreviewShowcase() {
   const [caption, setCaption] = useState(DEMO_SCENARIOS[0].deck.say);
   const [selection, setSelection] = useState<string | null>(null);
   const [batchId, setBatchId] = useState(1);
+  const gazeRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      gazeRef.current = { x: e.clientX, y: e.clientY };
+    };
+    window.addEventListener('pointermove', onMove, { passive: true });
+    return () => window.removeEventListener('pointermove', onMove);
+  }, []);
 
   const selectScenario = (sc: DemoScenario) => {
     setScenario(sc);
@@ -65,9 +75,9 @@ function BrowserPreviewShowcase() {
 
   return (
     <div className="v4-preview-stage">
-      {/* Compact top mode switcher for previewing all Koko v4 native surfaces */}
-      <nav className="preview-switcher v4-switcher" aria-label="Koko v4 Preview">
-        <span className="ps-brand">koko v4 · native</span>
+      {/* Compact top mode switcher for previewing all Koko v2.2 native surfaces */}
+      <nav className="preview-switcher v4-switcher" aria-label="Koko v2.2 Preview">
+        <span className="ps-brand">koko v2.2 · native</span>
         <div className="ps-tabs">
           <button
             type="button"
@@ -127,6 +137,7 @@ function BrowserPreviewShowcase() {
               previewMode={view}
               previewSettings={settings}
               previewHasKey={view === 'settings'}
+              previewGazeRef={gazeRef}
               onPreviewSettingsChange={setSettings}
               onPreviewComplete={(next) => {
                 setSettings(next);
@@ -209,9 +220,9 @@ function BrowserPreviewShowcase() {
           <ScreenAnnotations items={PREVIEW_ANNOTATIONS[scenario.id] ?? []} batchId={batchId} />
 
           <VisualStage
-            deck={{ ...scenario.deck, anchorRect: { x: 42, y: 74, w: 520, h: 360 } }}
+            deck={{ ...scenario.deck, anchorRect: { x: 42, y: 74, w: 520, h: 340 } }}
             layout="right-stack"
-            dockRect={{ x: Math.max(0, (window.innerWidth - 480) * 0.5), y: window.innerHeight - 134, w: 480, h: 118 }}
+            dockRect={{ x: Math.max(0, (window.innerWidth - 480) * 0.5), y: window.innerHeight - 140, w: 480, h: 124 }}
             onAction={(p) => {
               setTopic('Follow-up');
               setCaption(p);
@@ -226,6 +237,7 @@ function BrowserPreviewShowcase() {
               previewTopic={topic}
               previewCaption={caption}
               previewSelection={selection}
+              previewGazeRef={gazeRef}
               onPreviewAction={(action, value) => {
                 if (action === 'settings') setView('settings');
                 else if (action === 'live') {
@@ -257,26 +269,29 @@ export function App() {
   const [route, setRoute] = useState<WindowRoute>(getWindowRoute);
 
   useEffect(() => {
+    document.documentElement.dataset.tauri = isTauri() ? 'true' : 'false';
     const onHash = () => setRoute(getWindowRoute());
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  if (!isTauri()) {
-    return <BrowserPreviewShowcase />;
-  }
+  const content = !isTauri()
+    ? <BrowserPreviewShowcase />
+    : (() => {
+        switch (route) {
+          case 'settings':
+            return <SettingsWindow />;
+          case 'card':
+            return <CardWindow />;
+          case 'lasso':
+            return <LassoWindow />;
+          case 'hud':
+          default:
+            return <HudWindow />;
+        }
+      })();
 
-  switch (route) {
-    case 'settings':
-      return <SettingsWindow />;
-    case 'card':
-      return <CardWindow />;
-    case 'lasso':
-      return <LassoWindow />;
-    case 'hud':
-    default:
-      return <HudWindow />;
-  }
+  return <ErrorBoundary>{content}</ErrorBoundary>;
 }
 
 export default App;

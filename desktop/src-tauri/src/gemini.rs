@@ -95,6 +95,88 @@ pub fn pick_model(tier: &ModelTier, needs_code: bool, force_model: Option<&str>)
     }
 }
 
+/// Ordered, deduplicated Gemini fallback chain so transient 429/503s on preview models recover cleanly.
+pub fn build_model_chain(preferred: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let trimmed = preferred.trim();
+    if !trimmed.is_empty() {
+        chain.push(trimmed.to_string());
+    }
+    for fb in ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"] {
+        if !chain.iter().any(|m| m == fb) {
+            chain.push(fb.to_string());
+        }
+    }
+    chain
+}
+
+/// Posts a generateContent request across a fallback chain with retry backoff on transient HTTP/network errors.
+/// Immediately aborts on 401/403 (bad key); skips to the next model on 400/404 (unsupported model/schema).
+async fn post_gemini_with_fallback(
+    api_key: &str,
+    chain: &[String],
+    body: &Value,
+) -> Result<(Value, String), String> {
+    if chain.is_empty() {
+        return Err("No Gemini models configured".into());
+    }
+    let client = http_client();
+    let mut last_err = String::from("Gemini unavailable");
+    'models: for (mi, m) in chain.iter().enumerate() {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+        );
+        let attempts = 2;
+        for attempt in 0..attempts {
+            let sent = client
+                .post(&url)
+                .header("x-goog-api-key", api_key)
+                .json(body)
+                .send()
+                .await;
+            let resp = match sent {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("Network error reaching Gemini ({m}): {e}");
+                    crate::log::warn("gemini", &last_err);
+                    if attempt + 1 < attempts {
+                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                    }
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let v: Value = resp.json().await.unwrap_or(Value::Null);
+            if status.is_success() {
+                if mi > 0 || attempt > 0 {
+                    crate::log::info("gemini", &format!("Succeeded on {m} (chain idx {mi}, attempt {attempt})"));
+                }
+                return Ok((v, m.clone()));
+            }
+            let msg = v["error"]["message"].as_str().unwrap_or("Gemini API error").to_string();
+            last_err = format!("HTTP {status} on {m}: {msg}");
+            let code = status.as_u16();
+            if matches!(code, 401 | 403) {
+                crate::log::err("gemini", &last_err);
+                break 'models;
+            }
+            let transient = matches!(code, 429 | 500 | 502 | 503 | 504);
+            if !transient {
+                crate::log::warn("gemini", &format!("Skipping {m} after {last_err}"));
+                continue 'models;
+            }
+            crate::log::warn(
+                "gemini",
+                &format!("Transient error ({last_err}), retry {}/{}", attempt + 1, attempts),
+            );
+            if attempt + 1 < attempts {
+                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// Robustly extract a JSON object even if a code_execution turn wraps text around it.
 pub fn extract_json_object(raw: &str) -> Result<Value, String> {
     let trimmed = raw.trim();
@@ -127,10 +209,7 @@ pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) ->
         let s = state.settings.lock().map_err(|_| "settings lock poisoned")?;
         (s.allow_agent_actions, s.daily_budget_usd)
     };
-    let model = "gemini-3.8-flash".to_string();
-    let client = Client::new();
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
-
+    let model_chain = build_model_chain("gemini-3.8-flash");
     let initial_img = match req.image_base64.clone().filter(|s| !s.is_empty()) {
         Some(b64) => Some(b64),
         None => capture::capture_screen_compact(None, 1024, 72).ok().map(|e| e.base64_jpeg),
@@ -156,6 +235,7 @@ pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) ->
     let mut action_log: Vec<String> = Vec::new();
     let mut visual_pushed = false;
     let mut final_text = String::new();
+    let mut last_model_used = model_chain[0].clone();
 
     for _step in 0..5 {
         if state.agent_abort.load(Ordering::SeqCst) {
@@ -174,23 +254,8 @@ pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) ->
             "generationConfig": { "maxOutputTokens": 600 }
         });
 
-        let resp = client
-            .post(&url)
-            .header("x-goog-api-key", api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Network error reaching Gemini: {e}"))?;
-
-        let status = resp.status();
-        let payload: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Invalid Gemini response JSON: {e}"))?;
-        if !status.is_success() {
-            let msg = payload["error"]["message"].as_str().unwrap_or("Gemini API error");
-            return Err(format!("HTTP {status}: {msg}"));
-        }
+        let (payload, used_model) = post_gemini_with_fallback(api_key, &model_chain, &body).await?;
+        last_model_used = used_model.clone();
 
         let in_tok = payload["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0);
         let out_tok = payload["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(0);
@@ -198,7 +263,7 @@ pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) ->
         total_out += out_tok;
         {
             let mut ledger = state.ledger.lock().map_err(|_| "ledger lock poisoned")?;
-            total_cost += ledger.record(&model, in_tok, out_tok);
+            total_cost += ledger.record(&used_model, in_tok, out_tok);
             ledger.save();
             state.emit_event("koko://usage", serde_json::to_value(&*ledger).unwrap_or(Value::Null));
         }
@@ -292,7 +357,7 @@ pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) ->
 
     Ok(AskResponse {
         deck,
-        model_used: model,
+        model_used: last_model_used,
         cached: false,
         input_tokens: total_in,
         output_tokens: total_out,
@@ -380,64 +445,8 @@ pub async fn ask_visual(state: &AppState, api_key: &str, req: AskRequest) -> Res
 
     // Resilient call: preview models are frequently overloaded (HTTP 503/429). Retry with a short
     // backoff, then fall through to stable models so the user never sees "too much traffic".
-    let mut chain: Vec<String> = vec![model.clone()];
-    for fb in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
-        if !chain.iter().any(|m| m == fb) {
-            chain.push(fb.to_string());
-        }
-    }
-    let client = http_client();
-    let mut payload: Value = Value::Null;
-    let mut last_err = String::from("Gemini unavailable");
-    let mut ok = false;
-    let mut used_model = model.clone();
-    'models: for (mi, m) in chain.iter().enumerate() {
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
-        );
-        let attempts = if mi == 0 { 2 } else { 1 };
-        for attempt in 0..attempts {
-            let sent = client
-                .post(&url)
-                .header("x-goog-api-key", api_key)
-                .json(&body)
-                .send()
-                .await;
-            let resp = match sent {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = format!("Network error reaching Gemini: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                    continue;
-                }
-            };
-            let status = resp.status();
-            let v: Value = resp.json().await.unwrap_or(Value::Null);
-            if status.is_success() {
-                payload = v;
-                ok = true;
-                used_model = m.clone();
-                break 'models;
-            }
-            let msg = v["error"]["message"].as_str().unwrap_or("Gemini API error").to_string();
-            last_err = format!("HTTP {status}: {msg}");
-            let transient = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504);
-            if !transient {
-                // 400/403/404: bad key or model not available on this key, so try the next model
-                if matches!(status.as_u16(), 401 | 403) {
-                    break 'models;
-                }
-                continue 'models;
-            }
-            if attempt + 1 < attempts {
-                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-            }
-        }
-    }
-    if !ok {
-        return Err(last_err);
-    }
-    let model = used_model;
+    let chain = build_model_chain(&model);
+    let (payload, model) = post_gemini_with_fallback(api_key, &chain, &body).await?;
 
     let input_tokens = payload["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0);
     let output_tokens = payload["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(0);
@@ -521,6 +530,30 @@ mod tests {
         let v = extract_json_object(raw).unwrap();
         assert_eq!(v["topic"], "Test");
         assert_eq!(v["checked_by_code"], true);
+    }
+
+    #[test]
+    fn build_model_chain_deduplicates_and_orders_fallbacks() {
+        let c1 = build_model_chain("gemini-3.8-flash");
+        assert_eq!(
+            c1,
+            vec![
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite"
+            ]
+        );
+        let c2 = build_model_chain("gemini-3.5-flash-lite");
+        assert_eq!(
+            c2,
+            vec!["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+        );
+        let c3 = build_model_chain("");
+        assert_eq!(
+            c3,
+            vec!["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+        );
     }
 }
 

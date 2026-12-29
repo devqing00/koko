@@ -114,6 +114,8 @@ export interface AppSettings {
   onboarding_complete: boolean;
   wake_word_enabled: boolean;
   start_with_windows: boolean;
+  mic_device: string;
+  wake_sensitivity: 'sensitive' | 'balanced' | 'strict';
 }
 
 export interface KokoVoiceOption {
@@ -147,6 +149,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   onboarding_complete: false,
   wake_word_enabled: true,
   start_with_windows: false,
+  mic_device: '',
+  wake_sensitivity: 'balanced',
 };
 
 export interface TokenLedger {

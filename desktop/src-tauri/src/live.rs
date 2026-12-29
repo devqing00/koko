@@ -46,12 +46,24 @@ Confirm OS actions briefly as you perform them."
 
 /// Builds the BidiGenerateContent setup payload.
 /// Omits thinkingConfig for fastest (~500ms) conversational voice latency.
-pub fn build_live_setup(voice_name: &str, user_name: &str, allow_actions: bool, model: &str) -> Value {
+/// `behavior: "BLOCKING"` is only valid on `gemini-live-1` (rejected on legacy 2.5 native-audio preview).
+pub fn build_live_setup(
+    voice_name: &str,
+    user_name: &str,
+    allow_actions: bool,
+    model: &str,
+    resume_handle: Option<&str>,
+) -> Value {
     let voice = if voice_name.trim().is_empty() { "Kore" } else { voice_name.trim() };
     let full_model = if model.starts_with("models/") {
         model.to_string()
     } else {
         format!("models/{model}")
+    };
+    let blocking_flag = full_model == format!("models/{PRIMARY_LIVE_MODEL}");
+    let resumption = match resume_handle.filter(|h| !h.trim().is_empty()) {
+        Some(h) => json!({ "handle": h }),
+        None => json!({}),
     };
     json!({
         "setup": {
@@ -72,13 +84,14 @@ pub fn build_live_setup(voice_name: &str, user_name: &str, allow_actions: bool, 
                     "targetTokens": "8000"
                 }
             },
+            "sessionResumption": resumption,
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
             "systemInstruction": {
                 "parts": [{ "text": build_system_prompt(user_name) }]
             },
             "tools": [{
-                "functionDeclarations": system_ctl::agent_tool_declarations(allow_actions, true)
+                "functionDeclarations": system_ctl::agent_tool_declarations(allow_actions, blocking_flag)
             }]
         }
     })
@@ -225,6 +238,7 @@ async fn connect_google_live(
     voice: &str,
     user_name: &str,
     allow_actions: bool,
+    resume_handle: Option<&str>,
 ) -> Result<
     (
         futures_util::stream::SplitSink<
@@ -242,16 +256,37 @@ async fn connect_google_live(
     let mut last_err = String::new();
 
     // Two passes: preview Live models often answer 503 once and succeed a moment later.
-    for model in [PRIMARY_LIVE_MODEL, FALLBACK_LIVE_MODEL, PRIMARY_LIVE_MODEL, FALLBACK_LIVE_MODEL] {
+    // On a resumed connection, attempt the handle once on the primary model, then fall back cleanly.
+    let plan: Vec<(&'static str, Option<&str>)> = if let Some(h) = resume_handle.filter(|s| !s.trim().is_empty()) {
+        vec![
+            (PRIMARY_LIVE_MODEL, Some(h)),
+            (PRIMARY_LIVE_MODEL, None),
+            (FALLBACK_LIVE_MODEL, None),
+        ]
+    } else {
+        vec![
+            (PRIMARY_LIVE_MODEL, None),
+            (FALLBACK_LIVE_MODEL, None),
+            (PRIMARY_LIVE_MODEL, None),
+            (FALLBACK_LIVE_MODEL, None),
+        ]
+    };
+
+    for (model, handle) in plan {
         if !last_err.is_empty() {
             tokio::time::sleep(Duration::from_millis(450)).await;
         }
+        crate::log::info(
+            "live",
+            format!("Connecting to {model} (resume={})", handle.is_some()),
+        );
         match tokio::time::timeout(Duration::from_secs(8), connect_async(&ws_url)).await {
             Ok(Ok((ws_stream, _))) => {
                 let (mut g_sink, mut g_stream) = ws_stream.split();
-                let setup_msg = build_live_setup(voice, user_name, allow_actions, model);
+                let setup_msg = build_live_setup(voice, user_name, allow_actions, model, handle);
                 if let Err(e) = g_sink.send(GoogleWsMsg::Text(setup_msg.to_string())).await {
                     last_err = format!("Failed sending setup to {model}: {e}");
+                    crate::log::warn("live", &last_err);
                     continue;
                 }
                 // Wait up to 6s for setupComplete; if model closes/rejects, fall back to next model
@@ -292,16 +327,32 @@ async fn connect_google_live(
                 .await;
 
                 match wait_setup {
-                    Ok(Ok(())) => return Ok((g_sink, g_stream, model)),
-                    Ok(Err(e)) => last_err = e,
-                    Err(_) => last_err = format!("Timed out waiting for {model} setupComplete"),
+                    Ok(Ok(())) => {
+                        crate::log::info("live", format!("Connected to {model}"));
+                        return Ok((g_sink, g_stream, model));
+                    }
+                    Ok(Err(e)) => {
+                        crate::log::warn("live", &e);
+                        last_err = e;
+                    }
+                    Err(_) => {
+                        last_err = format!("Timed out waiting for {model} setupComplete");
+                        crate::log::warn("live", &last_err);
+                    }
                 }
             }
-            Ok(Err(e)) => last_err = format!("WebSocket connect error: {e}"),
-            Err(_) => last_err = "Timed out connecting to Gemini Live API".into(),
+            Ok(Err(e)) => {
+                last_err = format!("WebSocket connect error: {e}");
+                crate::log::warn("live", &last_err);
+            }
+            Err(_) => {
+                last_err = "Timed out connecting to Gemini Live API".into();
+                crate::log::warn("live", &last_err);
+            }
         }
     }
 
+    crate::log::err("live", format!("All Live connect attempts failed: {last_err}"));
     Err(last_err)
 }
 
@@ -357,8 +408,11 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
 
     let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "connecting" })).await;
 
-    let (mut g_sink, mut g_stream, model_used) =
-        match connect_google_live(&api_key, &voice, &user_name, allow_actions).await {
+    let mut resume_handle: Option<String> = None;
+    let mut resume_attempts: u8 = 0;
+
+    let (mut g_sink, mut g_stream, mut model_used) =
+        match connect_google_live(&api_key, &voice, &user_name, allow_actions, None).await {
             Ok(res) => res,
             Err(e) => {
                 let _ = send_json(
@@ -369,6 +423,21 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                 return;
             }
         };
+
+    // Switch offline wake engine to Active ("Stop koko" mode) for the lifetime of this Live session.
+    struct WakePhaseGuard;
+    impl WakePhaseGuard {
+        fn activate() -> Self {
+            crate::wake::set_phase(crate::wake::WakePhase::Active);
+            Self
+        }
+    }
+    impl Drop for WakePhaseGuard {
+        fn drop(&mut self) {
+            crate::wake::set_phase(crate::wake::WakePhase::Standby);
+        }
+    }
+    let _wake_guard = WakePhaseGuard::activate();
 
     // Internal control channel so lasso / HUD / tray commands can inject into the live session
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<LiveClientMsg>();
@@ -429,303 +498,395 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
     let mut last_activity_ms = now_epoch_ms();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
 
-    loop {
-        tokio::select! {
-            _ = idle_tick.tick() => {
-                if now_epoch_ms().saturating_sub(last_activity_ms) >= 60_000 {
-                    let _ = send_json(
-                        &mut client_tx,
-                        json!({ "type": "state", "phase": "idle", "reason": "Paused after 60s silence to save credits" }),
-                    ).await;
-                    let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
-                    break;
-                }
-            }
-            Some((_dhash, jpg_b64)) = frame_rx.recv() => {
-                let frame_msg = json!({
-                    "realtimeInput": {
-                        "video": {
-                            "mimeType": "image/jpeg",
-                            "data": jpg_b64
-                        }
-                    }
-                });
-                if g_sink.send(GoogleWsMsg::Text(frame_msg.to_string())).await.is_err() {
-                    break;
-                }
-            }
-            maybe_ctrl = ctrl_rx.recv() => {
-                let Some(msg) = maybe_ctrl else { break; };
-                match msg {
-                    LiveClientMsg::Stop => {
+    'session: loop {
+        let reconnect_reason: Option<String>;
+
+        loop {
+            tokio::select! {
+                _ = idle_tick.tick() => {
+                    if now_epoch_ms().saturating_sub(last_activity_ms) >= 60_000 {
+                        let msg = "Paused after 60s silence to save credits";
+                        crate::log::info("live", msg);
+                        let _ = send_json(
+                            &mut client_tx,
+                            json!({ "type": "state", "phase": "idle", "detail": msg, "reason": msg }),
+                        ).await;
                         let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
-                        break;
+                        break 'session;
                     }
-                    LiveClientMsg::ScreenFrameNow => {
-                        last_activity_ms = now_epoch_ms();
-                        last_frame_check_ms = last_activity_ms;
-                        spawn_capture(true);
-                    }
-                    LiveClientMsg::Text(t) => {
-                        last_activity_ms = now_epoch_ms();
-                        let payload = json!({ "realtimeInput": { "text": t } });
-                        if g_sink.send(GoogleWsMsg::Text(payload.to_string())).await.is_err() {
-                            break;
-                        }
-                    }
-                    LiveClientMsg::ImageWithPrompt { b64, prompt } => {
-                        last_activity_ms = now_epoch_ms();
-                        let frame_msg = json!({
-                            "realtimeInput": {
-                                "video": { "mimeType": "image/jpeg", "data": b64 }
+                }
+                Some((_dhash, jpg_b64)) = frame_rx.recv() => {
+                    let frame_msg = json!({
+                        "realtimeInput": {
+                            "video": {
+                                "mimeType": "image/jpeg",
+                                "data": jpg_b64
                             }
-                        });
-                        if g_sink.send(GoogleWsMsg::Text(frame_msg.to_string())).await.is_err() {
-                            break;
                         }
-                        let txt_msg = json!({ "realtimeInput": { "text": prompt } });
-                        if g_sink.send(GoogleWsMsg::Text(txt_msg.to_string())).await.is_err() {
-                            break;
+                    });
+                    if g_sink.send(GoogleWsMsg::Text(frame_msg.to_string())).await.is_err() {
+                        break 'session;
+                    }
+                }
+                maybe_ctrl = ctrl_rx.recv() => {
+                    let Some(msg) = maybe_ctrl else { break 'session; };
+                    match msg {
+                        LiveClientMsg::Stop => {
+                            let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
+                            break 'session;
+                        }
+                        LiveClientMsg::ScreenFrameNow => {
+                            last_activity_ms = now_epoch_ms();
+                            last_frame_check_ms = last_activity_ms;
+                            spawn_capture(true);
+                        }
+                        LiveClientMsg::Text(t) => {
+                            last_activity_ms = now_epoch_ms();
+                            let payload = json!({ "realtimeInput": { "text": t } });
+                            if g_sink.send(GoogleWsMsg::Text(payload.to_string())).await.is_err() {
+                                break 'session;
+                            }
+                        }
+                        LiveClientMsg::ImageWithPrompt { b64, prompt } => {
+                            last_activity_ms = now_epoch_ms();
+                            let frame_msg = json!({
+                                "realtimeInput": {
+                                    "video": { "mimeType": "image/jpeg", "data": b64 }
+                                }
+                            });
+                            if g_sink.send(GoogleWsMsg::Text(frame_msg.to_string())).await.is_err() {
+                                break 'session;
+                            }
+                            let txt_msg = json!({ "realtimeInput": { "text": prompt } });
+                            if g_sink.send(GoogleWsMsg::Text(txt_msg.to_string())).await.is_err() {
+                                break 'session;
+                            }
                         }
                     }
                 }
-            }
-            maybe_client = client_rx.next() => {
-                let Some(Ok(cmsg)) = maybe_client else {
-                    let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
-                    break;
-                };
-                match cmsg {
-                    AxumWsMsg::Binary(pcm_bytes) => {
-                        if pcm_bytes.is_empty() {
-                            continue;
+                maybe_client = client_rx.next() => {
+                    let Some(Ok(cmsg)) = maybe_client else {
+                        let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
+                        break 'session;
+                    };
+                    match cmsg {
+                        AxumWsMsg::Binary(pcm_bytes) => {
+                            if pcm_bytes.is_empty() {
+                                continue;
+                            }
+                            let now = now_epoch_ms();
+                            last_activity_ms = now;
+                            if now.saturating_sub(last_frame_check_ms) >= 3_000 {
+                                last_frame_check_ms = now;
+                                spawn_capture(false);
+                            }
+                            let b64 = B64.encode(&pcm_bytes);
+                            let audio_msg = json!({
+                                "realtimeInput": {
+                                    "audio": {
+                                        "mimeType": "audio/pcm;rate=16000",
+                                        "data": b64
+                                    }
+                                }
+                            });
+                            if g_sink.send(GoogleWsMsg::Text(audio_msg.to_string())).await.is_err() {
+                                break 'session;
+                            }
                         }
-                        let now = now_epoch_ms();
-                        last_activity_ms = now;
-                        if now.saturating_sub(last_frame_check_ms) >= 3_000 {
-                            last_frame_check_ms = now;
-                            spawn_capture(false);
-                        }
-                        let b64 = B64.encode(&pcm_bytes);
-                        let audio_msg = json!({
-                            "realtimeInput": {
-                                "audio": {
-                                    "mimeType": "audio/pcm;rate=16000",
-                                    "data": b64
+                        AxumWsMsg::Text(txt) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                match v["type"].as_str().unwrap_or("") {
+                                    "stop" => {
+                                        let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
+                                        break 'session;
+                                    }
+                                    "audio_stream_end" => {
+                                        let end_msg = json!({ "realtimeInput": { "audioStreamEnd": true } });
+                                        if g_sink.send(GoogleWsMsg::Text(end_msg.to_string())).await.is_err() {
+                                            break 'session;
+                                        }
+                                    }
+                                    "screen_now" => {
+                                        last_activity_ms = now_epoch_ms();
+                                        last_frame_check_ms = last_activity_ms;
+                                        spawn_capture(true);
+                                    }
+                                    "text" => {
+                                        if let Some(t) = v["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                                            last_activity_ms = now_epoch_ms();
+                                            let payload = json!({ "realtimeInput": { "text": t.trim() } });
+                                            if g_sink.send(GoogleWsMsg::Text(payload.to_string())).await.is_err() {
+                                                break 'session;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                        });
-                        if g_sink.send(GoogleWsMsg::Text(audio_msg.to_string())).await.is_err() {
+                        }
+                        AxumWsMsg::Close(_) => {
+                            let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
+                            break 'session;
+                        }
+                        _ => {}
+                    }
+                }
+                maybe_google = g_stream.next() => {
+                    let Some(Ok(gmsg)) = maybe_google else {
+                        if resume_handle.is_some() && resume_attempts < 2 {
+                            reconnect_reason = Some("upstream stream ended".into());
                             break;
                         }
+                        break 'session;
+                    };
+                    let raw = match gmsg {
+                        GoogleWsMsg::Text(s) => s,
+                        GoogleWsMsg::Binary(b) => match String::from_utf8(b) {
+                            Ok(s) => s,
+                            Err(_) => continue,
+                        },
+                        GoogleWsMsg::Close(frame) => {
+                            let reason = frame
+                                .map(|f| format!("{} {}", f.code, f.reason))
+                                .unwrap_or_else(|| "closed".into());
+                            crate::log::info("live", format!("Upstream closed: {reason}"));
+                            break 'session;
+                        }
+                        _ => continue,
+                    };
+                    let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue; };
+
+                    if let Some(upd) = v.get("sessionResumptionUpdate") {
+                        let resumable = upd["resumable"].as_bool().unwrap_or(true);
+                        if resumable {
+                            if let Some(h) = upd["newHandle"].as_str().filter(|s| !s.trim().is_empty()) {
+                                resume_handle = Some(h.to_string());
+                            }
+                        }
                     }
-                    AxumWsMsg::Text(txt) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                            match v["type"].as_str().unwrap_or("") {
-                                "stop" => {
-                                    let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
-                                    break;
-                                }
-                                "screen_now" => {
-                                    last_activity_ms = now_epoch_ms();
-                                    last_frame_check_ms = last_activity_ms;
-                                    spawn_capture(true);
-                                }
-                                "text" => {
-                                    if let Some(t) = v["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                                        last_activity_ms = now_epoch_ms();
-                                        let payload = json!({ "realtimeInput": { "text": t.trim() } });
-                                        if g_sink.send(GoogleWsMsg::Text(payload.to_string())).await.is_err() {
-                                            break;
+
+                    if let Some(sc) = v.get("serverContent") {
+                        if sc["interrupted"].as_bool() == Some(true) {
+                            let _ = send_json(&mut client_tx, json!({ "type": "interrupted" })).await;
+                            if current_phase != "listening" {
+                                current_phase = "listening";
+                                let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "listening" })).await;
+                            }
+                        }
+                        if let Some(tr) = sc["interimInputTranscription"]["text"].as_str() {
+                            if !tr.trim().is_empty() {
+                                last_activity_ms = now_epoch_ms();
+                                let _ = send_json(
+                                    &mut client_tx,
+                                    json!({ "type": "transcript", "role": "user", "text": tr.trim(), "interim": true }),
+                                ).await;
+                            }
+                        }
+                        if let Some(tr) = sc["inputTranscription"]["text"].as_str() {
+                            if !tr.trim().is_empty() {
+                                last_activity_ms = now_epoch_ms();
+                                let _ = send_json(
+                                    &mut client_tx,
+                                    json!({ "type": "transcript", "role": "user", "text": tr.trim(), "interim": false }),
+                                ).await;
+                            }
+                        }
+                        if let Some(tr) = sc["outputTranscription"]["text"].as_str() {
+                            if !tr.trim().is_empty() {
+                                last_activity_ms = now_epoch_ms();
+                                let _ = send_json(
+                                    &mut client_tx,
+                                    json!({ "type": "transcript", "role": "koko", "text": tr.trim(), "interim": false }),
+                                ).await;
+                            }
+                        }
+                        if let Some(parts) = sc["modelTurn"]["parts"].as_array() {
+                            for p in parts {
+                                if let Some(inline) = p.get("inlineData") {
+                                    if inline["mimeType"].as_str().unwrap_or("").starts_with("audio/pcm") {
+                                        if let Some(data) = inline["data"].as_str() {
+                                            if let Ok(pcm24k) = B64.decode(data) {
+                                                last_activity_ms = now_epoch_ms();
+                                                if current_phase != "speaking" {
+                                                    current_phase = "speaking";
+                                                    let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "speaking" })).await;
+                                                }
+                                                // Raw binary PCM24k frame -> ZERO base64 & ZERO COM event overhead!
+                                                if client_tx.send(AxumWsMsg::Binary(pcm24k)).await.is_err() {
+                                                    let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
+                                                    break 'session;
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                                _ => {}
                             }
                         }
-                    }
-                    AxumWsMsg::Close(_) => {
-                        let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            maybe_google = g_stream.next() => {
-                let Some(Ok(gmsg)) = maybe_google else {
-                    break;
-                };
-                let raw = match gmsg {
-                    GoogleWsMsg::Text(s) => s,
-                    GoogleWsMsg::Binary(b) => match String::from_utf8(b) {
-                        Ok(s) => s,
-                        Err(_) => continue,
-                    },
-                    GoogleWsMsg::Close(_) => break,
-                    _ => continue,
-                };
-                let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue; };
-
-                if let Some(sc) = v.get("serverContent") {
-                    if sc["interrupted"].as_bool() == Some(true) {
-                        let _ = send_json(&mut client_tx, json!({ "type": "interrupted" })).await;
-                        if current_phase != "listening" {
+                        if sc["turnComplete"].as_bool() == Some(true) && current_phase != "listening" {
                             current_phase = "listening";
                             let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "listening" })).await;
                         }
                     }
-                    if let Some(tr) = sc["inputTranscription"]["text"].as_str() {
-                        if !tr.trim().is_empty() {
-                            last_activity_ms = now_epoch_ms();
-                            let _ = send_json(
-                                &mut client_tx,
-                                json!({ "type": "transcript", "role": "user", "text": tr.trim() }),
-                            ).await;
-                        }
-                    }
-                    if let Some(tr) = sc["outputTranscription"]["text"].as_str() {
-                        if !tr.trim().is_empty() {
-                            last_activity_ms = now_epoch_ms();
-                            let _ = send_json(
-                                &mut client_tx,
-                                json!({ "type": "transcript", "role": "koko", "text": tr.trim() }),
-                            ).await;
-                        }
-                    }
-                    if let Some(parts) = sc["modelTurn"]["parts"].as_array() {
-                        for p in parts {
-                            if let Some(inline) = p.get("inlineData") {
-                                if inline["mimeType"].as_str().unwrap_or("").starts_with("audio/pcm") {
-                                    if let Some(data) = inline["data"].as_str() {
-                                        if let Ok(pcm24k) = B64.decode(data) {
-                                            last_activity_ms = now_epoch_ms();
-                                            if current_phase != "speaking" {
-                                                current_phase = "speaking";
-                                                let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "speaking" })).await;
-                                            }
-                                            // Raw binary PCM24k frame -> ZERO base64 & ZERO COM event overhead!
-                                            if client_tx.send(AxumWsMsg::Binary(pcm24k)).await.is_err() {
-                                                let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
-                                                break;
-                                            }
-                                        }
-                                    }
+
+                    if let Some(calls) = v["toolCall"]["functionCalls"].as_array() {
+                        let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "acting" })).await;
+                        let allow_now = state.settings.lock().map(|s| s.allow_agent_actions).unwrap_or(false);
+                        let calls_owned = calls.clone();
+                        let st_tool = state.clone();
+
+                        // Run ALL OS tool calls / screen captures on blocking pool so Tokio never stalls!
+                        let (responses, fresh_frames) = tokio::task::spawn_blocking(move || {
+                            let mut responses = Vec::new();
+                            let mut frames = Vec::new();
+                            for fc in calls_owned {
+                                let id = fc["id"].as_str().unwrap_or("").to_string();
+                                let name = fc["name"].as_str().unwrap_or("").to_string();
+                                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                                crate::log::info("live", format!("tool call: {name}"));
+                                let (result, maybe_jpg) =
+                                    system_ctl::execute_agent_tool(&st_tool, &name, &args, allow_now);
+                                if let Some(jpg) = maybe_jpg {
+                                    frames.push(jpg);
                                 }
+                                responses.push(json!({
+                                    "id": id,
+                                    "name": name,
+                                    "response": result
+                                }));
                             }
+                            (responses, frames)
+                        })
+                        .await
+                        .unwrap_or_default();
+
+                        for jpg in fresh_frames {
+                            let frame_msg = json!({
+                                "realtimeInput": {
+                                    "video": { "mimeType": "image/jpeg", "data": jpg }
+                                }
+                            });
+                            let _ = g_sink.send(GoogleWsMsg::Text(frame_msg.to_string())).await;
                         }
-                    }
-                    if sc["turnComplete"].as_bool() == Some(true) && current_phase != "listening" {
+                        let reply = json!({ "toolResponse": { "functionResponses": responses } });
+                        if g_sink.send(GoogleWsMsg::Text(reply.to_string())).await.is_err() {
+                            break 'session;
+                        }
                         current_phase = "listening";
                         let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "listening" })).await;
                     }
-                }
 
-                if let Some(calls) = v["toolCall"]["functionCalls"].as_array() {
-                    let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "acting" })).await;
-                    let allow_now = state.settings.lock().map(|s| s.allow_agent_actions).unwrap_or(false);
-                    let calls_owned = calls.clone();
-                    let st_tool = state.clone();
-
-                    // Run ALL OS tool calls / screen captures on blocking pool so Tokio never stalls!
-                    let (responses, fresh_frames) = tokio::task::spawn_blocking(move || {
-                        let mut responses = Vec::new();
-                        let mut frames = Vec::new();
-                        for fc in calls_owned {
-                            let id = fc["id"].as_str().unwrap_or("").to_string();
-                            let name = fc["name"].as_str().unwrap_or("").to_string();
-                            let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                            let (result, maybe_jpg) =
-                                system_ctl::execute_agent_tool(&st_tool, &name, &args, allow_now);
-                            if let Some(jpg) = maybe_jpg {
-                                frames.push(jpg);
+                    if let Some(um) = v.get("usageMetadata") {
+                        let mut audio_in = 0u64;
+                        let mut text_in = 0u64;
+                        let mut img_in = 0u64;
+                        if let Some(arr) = um["promptTokensDetails"].as_array() {
+                            for d in arr {
+                                let count = d["tokenCount"].as_u64().unwrap_or(0);
+                                match d["modality"].as_str().unwrap_or("") {
+                                    "AUDIO" => audio_in += count,
+                                    "IMAGE" | "VIDEO" => img_in += count,
+                                    _ => text_in += count,
+                                }
                             }
-                            responses.push(json!({
-                                "id": id,
-                                "name": name,
-                                "response": result
-                            }));
-                        }
-                        (responses, frames)
-                    })
-                    .await
-                    .unwrap_or_default();
-
-                    for jpg in fresh_frames {
-                        let frame_msg = json!({
-                            "realtimeInput": {
-                                "video": { "mimeType": "image/jpeg", "data": jpg }
-                            }
-                        });
-                        let _ = g_sink.send(GoogleWsMsg::Text(frame_msg.to_string())).await;
-                    }
-                    let reply = json!({ "toolResponse": { "functionResponses": responses } });
-                    if g_sink.send(GoogleWsMsg::Text(reply.to_string())).await.is_err() {
-                        break;
-                    }
-                    current_phase = "listening";
-                    let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "listening" })).await;
-                }
-
-                if let Some(um) = v.get("usageMetadata") {
-                    let mut audio_in = 0u64;
-                    let mut text_in = 0u64;
-                    let mut img_in = 0u64;
-                    if let Some(arr) = um["promptTokensDetails"].as_array() {
-                        for d in arr {
-                            let count = d["tokenCount"].as_u64().unwrap_or(0);
-                            match d["modality"].as_str().unwrap_or("") {
-                                "AUDIO" => audio_in += count,
-                                "IMAGE" | "VIDEO" => img_in += count,
-                                _ => text_in += count,
-                            }
-                        }
-                    } else {
-                        text_in = um["promptTokenCount"].as_u64().unwrap_or(0);
-                    }
-                    let mut audio_out = 0u64;
-                    let mut text_out = 0u64;
-                    if let Some(arr) = um["responseTokensDetails"].as_array() {
-                        for d in arr {
-                            let count = d["tokenCount"].as_u64().unwrap_or(0);
-                            match d["modality"].as_str().unwrap_or("") {
-                                "AUDIO" => audio_out += count,
-                                _ => text_out += count,
-                            }
-                        }
-                    } else {
-                        audio_out = um["candidatesTokenCount"].as_u64().unwrap_or(0);
-                    }
-                    let (cap_hit, usage_snapshot) = {
-                        if let Ok(mut ledger) = state.ledger.lock() {
-                            ledger.record_live_cost(audio_in, audio_out, text_in, text_out, img_in);
-                            let snap = ledger.clone();
-                            (daily_cap > 0.0 && ledger.today_usd >= daily_cap, Some(snap))
                         } else {
-                            (false, None)
+                            text_in = um["promptTokenCount"].as_u64().unwrap_or(0);
                         }
-                    };
-                    if let Some(snap) = usage_snapshot {
-                        let json_val = serde_json::to_value(&snap).unwrap_or(Value::Null);
-                        state.emit_event("koko://usage", json_val);
-                        tokio::task::spawn_blocking(move || snap.save());
+                        let mut audio_out = 0u64;
+                        let mut text_out = 0u64;
+                        if let Some(arr) = um["responseTokensDetails"].as_array() {
+                            for d in arr {
+                                let count = d["tokenCount"].as_u64().unwrap_or(0);
+                                match d["modality"].as_str().unwrap_or("") {
+                                    "AUDIO" => audio_out += count,
+                                    _ => text_out += count,
+                                }
+                            }
+                        } else {
+                            audio_out = um["candidatesTokenCount"].as_u64().unwrap_or(0);
+                        }
+                        let (cap_hit, usage_snapshot) = {
+                            if let Ok(mut ledger) = state.ledger.lock() {
+                                ledger.record_live_cost(audio_in, audio_out, text_in, text_out, img_in);
+                                let snap = ledger.clone();
+                                (daily_cap > 0.0 && ledger.today_usd >= daily_cap, Some(snap))
+                            } else {
+                                (false, None)
+                            }
+                        };
+                        if let Some(snap) = usage_snapshot {
+                            let json_val = serde_json::to_value(&snap).unwrap_or(Value::Null);
+                            state.emit_event("koko://usage", json_val);
+                            tokio::task::spawn_blocking(move || snap.save());
+                        }
+                        if cap_hit {
+                            let msg = "Daily spend cap reached";
+                            let _ = send_json(
+                                &mut client_tx,
+                                json!({ "type": "state", "phase": "idle", "detail": msg, "reason": msg }),
+                            ).await;
+                            let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
+                            break 'session;
+                        }
                     }
-                    if cap_hit {
+
+                    if v.get("goAway").is_some() {
+                        if resume_attempts < 2 {
+                            reconnect_reason = Some("goAway".into());
+                            break;
+                        }
+                        let msg = "Session refreshed — tap mic to continue";
                         let _ = send_json(
                             &mut client_tx,
-                            json!({ "type": "state", "phase": "idle", "reason": "Daily spend cap reached" }),
+                            json!({ "type": "state", "phase": "idle", "detail": msg, "reason": msg }),
                         ).await;
-                        let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
-                        break;
+                        break 'session;
                     }
                 }
+            }
+        }
 
-                if v.get("goAway").is_some() {
-                    let _ = send_json(
-                        &mut client_tx,
-                        json!({ "type": "state", "phase": "idle", "reason": "Session refreshed — tap mic to continue" }),
-                    ).await;
-                    break;
-                }
+        let Some(reason) = reconnect_reason else {
+            break 'session;
+        };
+        resume_attempts += 1;
+        crate::log::info(
+            "live",
+            format!(
+                "Reconnecting session ({reason}, attempt {resume_attempts}/2, handle={})",
+                resume_handle.is_some()
+            ),
+        );
+        let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
+        match connect_google_live(
+            &api_key,
+            &voice,
+            &user_name,
+            allow_actions,
+            resume_handle.as_deref(),
+        )
+        .await
+        {
+            Ok((new_sink, new_stream, new_model)) => {
+                g_sink = new_sink;
+                g_stream = new_stream;
+                model_used = new_model;
+                last_activity_ms = now_epoch_ms();
+                current_phase = "listening";
+                let _ = send_json(
+                    &mut client_tx,
+                    json!({ "type": "state", "phase": current_phase, "model": model_used }),
+                )
+                .await;
+            }
+            Err(e) => {
+                crate::log::warn("live", format!("Session reconnect failed: {e}"));
+                let msg = "Session refreshed — tap mic to continue";
+                let _ = send_json(
+                    &mut client_tx,
+                    json!({ "type": "state", "phase": "idle", "detail": msg, "reason": msg }),
+                )
+                .await;
+                break 'session;
             }
         }
     }
@@ -733,6 +894,7 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
     if let Ok(mut guard) = state.live_tx.lock() {
         *guard = None;
     }
+    crate::log::info("live", "Live session closed");
     let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "idle" })).await;
 }
 
@@ -741,32 +903,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_setup_uses_gemini_live_1_with_compression_and_respects_action_flag() {
-        let on = build_live_setup("Kore", "Qing", true, PRIMARY_LIVE_MODEL);
+    fn live_setup_uses_gemini_live_1_with_compression_resumption_and_safe_schemas() {
+        let on = build_live_setup("Kore", "Qing", true, PRIMARY_LIVE_MODEL, None);
         assert_eq!(on["setup"]["model"], "models/gemini-live-1");
         assert_eq!(on["setup"]["generationConfig"]["responseModalities"][0], "AUDIO");
         assert!(on["setup"]["contextWindowCompression"]["slidingWindow"].is_object());
+        assert_eq!(on["setup"]["sessionResumption"], json!({}));
         assert!(on["setup"]["systemInstruction"]["parts"][0]["text"]
             .as_str()
             .unwrap()
             .contains("Qing"));
-        let names_on: Vec<&str> = on["setup"]["tools"][0]["functionDeclarations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v["name"].as_str())
-            .collect();
+        let decls_on = on["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+        let names_on: Vec<&str> = decls_on.iter().filter_map(|v| v["name"].as_str()).collect();
         assert!(names_on.contains(&"click_at"));
         assert!(names_on.contains(&"show_visual"));
+        // behavior: "BLOCKING" must be present on gemini-live-1
+        assert!(decls_on.iter().all(|d| d["behavior"] == "BLOCKING"));
+        // 0-arg tools must omit empty parameters object
+        for zero_arg in ["inspect_screen", "list_windows"] {
+            let d = decls_on.iter().find(|d| d["name"] == zero_arg).unwrap();
+            assert!(d.get("parameters").is_none(), "{zero_arg} must omit empty parameters");
+        }
 
-        let off = build_live_setup("Puck", "", false, PRIMARY_LIVE_MODEL);
-        let names_off: Vec<&str> = off["setup"]["tools"][0]["functionDeclarations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v["name"].as_str())
-            .collect();
-        assert!(!names_off.contains(&"click_at"));
-        assert!(names_off.contains(&"show_visual"));
+        // Legacy fallback model must NOT include behavior: "BLOCKING"
+        let fb = build_live_setup("Puck", "", false, FALLBACK_LIVE_MODEL, Some("resume-tok-123"));
+        assert_eq!(fb["setup"]["sessionResumption"]["handle"], "resume-tok-123");
+        let decls_fb = fb["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+        let names_fb: Vec<&str> = decls_fb.iter().filter_map(|v| v["name"].as_str()).collect();
+        assert!(!names_fb.contains(&"click_at"));
+        assert!(names_fb.contains(&"show_visual"));
+        assert!(decls_fb.iter().all(|d| d.get("behavior").is_none()));
     }
 }

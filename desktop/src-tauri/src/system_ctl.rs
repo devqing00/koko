@@ -387,8 +387,7 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
     let mut decls = vec![
         add_behavior(json!({
             "name": "inspect_screen",
-            "description": "Capture current screen image and active window title before clicking or answering.",
-            "parameters": { "type": "OBJECT", "properties": {} }
+            "description": "Capture current screen image and active window title before clicking or answering."
         })),
         add_behavior(json!({
             "name": "show_visual",
@@ -430,8 +429,7 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
         })),
         add_behavior(json!({
             "name": "list_windows",
-            "description": "List open desktop windows.",
-            "parameters": { "type": "OBJECT", "properties": {} }
+            "description": "List open desktop windows."
         })),
         add_behavior(json!({
             "name": "focus_window",
@@ -804,6 +802,40 @@ pub fn open_url_external(url: &str) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         Ok(())
+    }
+}
+
+/// Opens a local directory in Windows Explorer without spawning a shell.
+pub fn open_folder_external(path: &std::path::Path) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(windows)]
+    {
+        return win_shell_open(&path.to_string_lossy());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Reads the current global cursor position in physical screen coordinates.
+pub fn get_cursor_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut pt).is_ok() {
+                return Some((pt.x, pt.y));
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 

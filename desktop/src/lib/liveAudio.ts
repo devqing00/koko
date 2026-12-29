@@ -1,12 +1,12 @@
-// Zero-lag WebAudio & Binary WebSocket engine for koko v4:
+// Zero-lag WebAudio & Binary WebSocket engine for koko v2.2:
 //  - BinaryLiveClient: raw 16kHz PCM16 ArrayBuffer -> ws://127.0.0.1:47821/live-ws (no Tauri IPC, no base64!)
 //  - LiveAudioPlayer: gapless 24kHz PCM16 playback (ArrayBuffer or base64 preview)
-//  - WakeWordListener: hands-free "Hey koko" detector via WebView2 SpeechRecognition
 //  - FreeVoiceEngine: optional continuous duplex fallback for Antigravity CLI mode
+// Note: "Hey koko" / "Stop koko" wake-word detection runs natively in pure Rust (WASAPI + Zipformer KWS).
 
 export interface LiveClientCallbacks {
   onState?: (state: string, detail?: string) => void;
-  onTranscript?: (role: 'user' | 'model', text: string) => void;
+  onTranscript?: (role: 'user' | 'model', text: string, interim?: boolean) => void;
   onInterrupted?: () => void;
   onError?: (message: string) => void;
   onMicLevel?: (level: number) => void;
@@ -142,6 +142,8 @@ export class BinaryLiveClient {
   private player = new LiveAudioPlayer();
   private muted = false;
   private lastSpeechAt = 0;
+  private inSpeech = false;
+  private preRoll: ArrayBuffer[] = [];
   private active = false;
   private callbacks: LiveClientCallbacks = {};
 
@@ -157,6 +159,11 @@ export class BinaryLiveClient {
       // ignore
     }
     if (next) {
+      if (this.inSpeech && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: 'audio_stream_end' }));
+      }
+      this.inSpeech = false;
+      this.preRoll = [];
       this.callbacks.onMicLevel?.(0);
     }
   }
@@ -166,6 +173,9 @@ export class BinaryLiveClient {
     this.active = true;
     this.callbacks = callbacks;
     this.muted = false;
+    this.inSpeech = false;
+    this.preRoll = [];
+    this.lastSpeechAt = 0;
     callbacks.onState?.('connecting');
 
     const ws = new WebSocket(wsUrl);
@@ -188,6 +198,7 @@ export class BinaryLiveClient {
             model?: string;
             role?: 'user' | 'model' | 'koko';
             text?: string;
+            interim?: boolean;
             message?: string;
           };
           const phase = msg.phase || msg.state;
@@ -197,7 +208,11 @@ export class BinaryLiveClient {
               this.stop();
             }
           } else if (msg.type === 'transcript' && msg.text) {
-            this.callbacks.onTranscript?.(msg.role === 'user' ? 'user' : 'model', msg.text);
+            this.callbacks.onTranscript?.(
+              msg.role === 'user' ? 'user' : 'model',
+              msg.text,
+              Boolean(msg.interim)
+            );
           } else if (msg.type === 'interrupted') {
             this.player.interrupt();
             this.callbacks.onSpeakerLevel?.(0);
@@ -285,13 +300,42 @@ export class BinaryLiveClient {
       this.callbacks.onMicLevel?.(lvl);
       if (this.muted || !data.pcm) return;
 
-      // Local RMS VAD with 700ms hangover — zero paid audio tokens during silence!
+      // Local RMS VAD with 3-chunk pre-roll ring buffer and 700ms hangover + explicit audioStreamEnd.
       const now = performance.now();
-      if ((data.rms ?? 0) > 0.014) {
+      const speakingNow = (data.rms ?? 0) > 0.014;
+      const socketOpen = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+
+      if (speakingNow) {
         this.lastSpeechAt = now;
-      }
-      if (now - this.lastSpeechAt <= 700 && this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(data.pcm);
+        if (!this.inSpeech) {
+          this.inSpeech = true;
+          if (socketOpen && this.preRoll.length > 0) {
+            for (const buf of this.preRoll) {
+              this.ws!.send(buf);
+            }
+            this.preRoll = [];
+          }
+        }
+        if (socketOpen) {
+          this.ws!.send(data.pcm);
+        }
+      } else if (this.inSpeech) {
+        if (now - this.lastSpeechAt <= 700) {
+          if (socketOpen) {
+            this.ws!.send(data.pcm);
+          }
+        } else {
+          this.inSpeech = false;
+          this.preRoll = [];
+          if (socketOpen) {
+            this.ws!.send(JSON.stringify({ type: 'audio_stream_end' }));
+          }
+        }
+      } else {
+        this.preRoll.push(data.pcm);
+        if (this.preRoll.length > 3) {
+          this.preRoll.shift();
+        }
       }
     };
 
@@ -347,123 +391,6 @@ export class BinaryLiveClient {
     this.teardownAudio();
     this.callbacks.onMicLevel?.(0);
     this.callbacks.onSpeakerLevel?.(0);
-  }
-}
-
-/**
- * Lightweight local wake-word listener for `"Hey koko"`.
- * Only runs when `enabled && !liveActive` — never streams audio anywhere paid.
- */
-const WAKE_RE = /\b(?:hey|hi|ok|okay)\s+(?:koko|coco|cocoa|gogo|koka|coke\s*o)\b[,:\s]*(.*)/i;
-
-export class WakeWordListener {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private rec: any = null;
-  private running = false;
-  private paused = false;
-  private cooldownUntil = 0;
-
-  static isSupported(): boolean {
-    if (typeof window === 'undefined') return false;
-    const w = window as unknown as Record<string, unknown>;
-    return Boolean(w.SpeechRecognition || w.webkitSpeechRecognition);
-  }
-
-  start(onWake: (trailingCommand: string) => void) {
-    if (this.running) return;
-    const w = window as unknown as Record<string, unknown>;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const Ctor = (w.SpeechRecognition || w.webkitSpeechRecognition) as any;
-    if (!Ctor) return;
-
-    this.running = true;
-    this.paused = false;
-
-    const rec = new Ctor();
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.lang = 'en-US';
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    rec.onresult = (ev: any) => {
-      if (this.paused || performance.now() < this.cooldownUntil) return;
-      for (let i = ev.resultIndex; i < ev.results.length; i++) {
-        const text = String(ev.results[i]?.[0]?.transcript ?? '');
-        const match = text.match(WAKE_RE);
-        if (match) {
-          const trailing = (match[1] || '').trim();
-          this.cooldownUntil = performance.now() + 2600;
-          this.paused = true;
-          try {
-            rec.stop();
-          } catch {
-            // ignore
-          }
-          playWakeChime();
-          onWake(trailing);
-          return;
-        }
-      }
-    };
-
-    rec.onerror = () => {
-      // swallow no-speech / aborted / network quietly
-    };
-
-    rec.onend = () => {
-      if (this.running && !this.paused) {
-        window.setTimeout(() => {
-          if (this.running && !this.paused) {
-            try {
-              rec.start();
-            } catch {
-              // ignore
-            }
-          }
-        }, 320);
-      }
-    };
-
-    this.rec = rec;
-    try {
-      rec.start();
-    } catch {
-      this.running = false;
-    }
-  }
-
-  pause() {
-    this.paused = true;
-    try {
-      this.rec?.stop();
-    } catch {
-      // ignore
-    }
-  }
-
-  resume() {
-    if (!this.running) return;
-    this.paused = false;
-    window.setTimeout(() => {
-      if (this.running && !this.paused) {
-        try {
-          this.rec?.start();
-        } catch {
-          // already started
-        }
-      }
-    }, 280);
-  }
-
-  stop() {
-    this.running = false;
-    this.paused = true;
-    try {
-      this.rec?.stop();
-    } catch {
-      // ignore
-    }
-    this.rec = null;
   }
 }
 

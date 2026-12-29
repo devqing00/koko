@@ -37,7 +37,7 @@ export function VisualStage({ deck, dockRect, layout = 'auto', onAction, onFocus
       // Deterministic editorial stack: right column first, overflow aligns under the anchor window.
       const gap = 16;
       const top = 74;
-      const limit = avoidRect.y - gap;
+      const limit = avoidRect.y - 24;
       const out: { x: number; y: number }[] = [];
       let yRight = top;
       let yLeft = deck.anchorRect ? deck.anchorRect.y + deck.anchorRect.h + 24 : top;
@@ -46,7 +46,7 @@ export function VisualStage({ deck, dockRect, layout = 'auto', onAction, onFocus
           out.push({ x: vp.w - 20 - s.w, y: yRight });
           yRight += s.h + gap;
         } else {
-          out.push({ x: deck.anchorRect ? deck.anchorRect.x : 20, y: yLeft });
+          out.push({ x: 20, y: Math.max(top, Math.min(yLeft, vp.h - s.h - 24)) });
           yLeft += s.h + gap;
         }
       }
