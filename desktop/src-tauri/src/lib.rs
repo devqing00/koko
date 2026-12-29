@@ -28,7 +28,7 @@ pub mod desktop {
     use crate::system_ctl::{self, InputAction};
     use crate::wake::{self, WakeConfig, WakeKind};
     use serde_json::{json, Value};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use tauri::image::Image;
     use tauri::menu::{Menu, MenuItem};
@@ -47,6 +47,7 @@ pub mod desktop {
         "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
 
     static WAKE_TEST: AtomicBool = AtomicBool::new(false);
+    static LAST_TRAY_CLICK_MS: AtomicU64 = AtomicU64::new(0);
     static WIN_BUILD_LOCK: Mutex<()> = Mutex::new(());
 
     const WIZARD_W: f64 = 840.0;
@@ -282,6 +283,11 @@ pub mod desktop {
         let win = build_window_logged(builder, "settings")?;
         apply_win32_settings_chrome(&win, wizard);
         attach_settings_close_handler(&win, app);
+        if visible {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
         log::info(
             "win",
             format!("created settings window ({sw}x{sh}, visible={visible}, post_install={post_install})"),
@@ -1564,13 +1570,18 @@ pub mod desktop {
                     .menu(&menu)
                     .show_menu_on_left_click(false)
                     .tooltip("koko — Say \"Hey koko\" · Ctrl+Alt+K Talk · Ctrl+Shift+K Circle")
-                    .on_tray_icon_event(move |tray, ev| {
-                        if let TrayIconEvent::Click {
+                    .on_tray_icon_event(move |tray, ev| match ev {
+                        TrayIconEvent::Click {
                             button: MouseButton::Left,
                             button_state: MouseButtonState::Up,
                             ..
-                        } = ev
-                        {
+                        } => {
+                            let now = now_epoch_ms();
+                            let prev = LAST_TRAY_CLICK_MS.load(Ordering::Relaxed);
+                            if now.saturating_sub(prev) < 450 {
+                                return;
+                            }
+                            LAST_TRAY_CLICK_MS.store(now, Ordering::Relaxed);
                             let app_c = tray.app_handle().clone();
                             tauri::async_runtime::spawn(async move {
                                 let done = app_c
@@ -1599,6 +1610,25 @@ pub mod desktop {
                                 }
                             });
                         }
+                        TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            LAST_TRAY_CLICK_MS.store(now_epoch_ms(), Ordering::Relaxed);
+                            let app_c = tray.app_handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                let done = app_c
+                                    .try_state::<Arc<AppState>>()
+                                    .and_then(|s| s.settings.lock().ok().map(|g| g.onboarding_complete))
+                                    .unwrap_or(false);
+                                if !done {
+                                    open_settings_safe(app_c, Some(true)).await;
+                                } else {
+                                    summon_hud_safe(app_c, None, true).await;
+                                }
+                            });
+                        }
+                        _ => {}
                     })
                     .on_menu_event(move |app, ev| match ev.id.as_ref() {
                         "talk" => {
@@ -1685,14 +1715,14 @@ pub mod desktop {
                     if let Ok(mut s) = setup_state.settings.lock() {
                         s.start_with_windows = true;
                         let snap = s.clone();
-                        tokio::task::spawn_blocking(move || {
+                        tauri::async_runtime::spawn_blocking(move || {
                             let _ = snap.save();
                         });
                     }
                     log::info("autostart", "reconciled start_with_windows=true from installer Run key");
                 }
                 if should_autostart {
-                    tokio::task::spawn_blocking(|| {
+                    tauri::async_runtime::spawn_blocking(|| {
                         if let Err(e) = system_ctl::set_autostart(true) {
                             log::warn("autostart", format!("startup auto-heal failed: {e}"));
                         }
@@ -1726,6 +1756,7 @@ pub mod desktop {
                 apply_wake(&handle);
                 spawn_cursor_gaze_thread(handle);
 
+                log::info("app", "setup() completed cleanly");
                 Ok(())
             })
             .invoke_handler(tauri::generate_handler![
@@ -1775,5 +1806,20 @@ pub mod desktop {
             ])
             .run(tauri::generate_context!())
             .expect("error while running koko");
+    }
+}
+
+#[cfg(test)]
+mod startup_safety_tests {
+    #[test]
+    fn setup_hook_never_calls_bare_tokio_spawn_outside_runtime() {
+        let src = include_str!("lib.rs");
+        let start = src.find(".setup(move |app|").expect("setup hook present");
+        let end = src[start..].find(".invoke_handler(").expect("invoke_handler after setup");
+        let setup_body = &src[start..start + end];
+        assert!(
+            !setup_body.contains("tokio::spawn(") && !setup_body.contains("tokio::task::spawn"),
+            "Tauri .setup() runs outside a Tokio runtime; use tauri::async_runtime::spawn* instead"
+        );
     }
 }

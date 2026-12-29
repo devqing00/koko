@@ -67,26 +67,55 @@ fn load_webview2_module() -> Option<HMODULE> {
         // 1. Next to koko.exe (normal NSIS install).
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                if let Some(h) = try_load_path(&dir.join("WebView2Loader.dll")) {
+                let candidate = dir.join("WebView2Loader.dll");
+                if let Some(h) = try_load_path(&candidate) {
+                    crate::log::info(
+                        "webview2",
+                        format!("loaded WebView2Loader.dll from {}", candidate.display()),
+                    );
                     return h.0 as usize;
                 }
             }
         }
         // 2. Per-user app data dir (%LOCALAPPDATA%\koko\WebView2Loader.dll).
         if let Some(local) = dirs::data_local_dir() {
-            if let Some(h) = ensure_and_load(local.join("koko")) {
+            let dir = local.join("koko");
+            if let Some(h) = ensure_and_load(dir.clone()) {
+                crate::log::info(
+                    "webview2",
+                    format!(
+                        "loaded WebView2Loader.dll from {}",
+                        dir.join("WebView2Loader.dll").display()
+                    ),
+                );
                 return h.0 as usize;
             }
         }
         // 3. Fallback to %TEMP%\koko-webview2\WebView2Loader.dll.
-        if let Some(h) = ensure_and_load(std::env::temp_dir().join("koko-webview2")) {
+        let tmp_dir = std::env::temp_dir().join("koko-webview2");
+        if let Some(h) = ensure_and_load(tmp_dir.clone()) {
+            crate::log::info(
+                "webview2",
+                format!(
+                    "loaded WebView2Loader.dll from {}",
+                    tmp_dir.join("WebView2Loader.dll").display()
+                ),
+            );
             return h.0 as usize;
         }
         // 4. Standard Windows DLL search path.
         let bare: Vec<u16> = "WebView2Loader.dll\0".encode_utf16().collect();
         if let Ok(h) = unsafe { LoadLibraryW(PCWSTR(bare.as_ptr())) } {
+            crate::log::info(
+                "webview2",
+                "loaded WebView2Loader.dll from system search path",
+            );
             return h.0 as usize;
         }
+        crate::log::err(
+            "webview2",
+            "failed to load WebView2Loader.dll from all 4 locations",
+        );
         0
     });
     if raw == 0 {

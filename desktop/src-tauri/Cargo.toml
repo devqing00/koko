@@ -1,6 +1,6 @@
 [package]
 name = "koko"
-version = "2.3.1"
+version = "2.3.2"
 description = "koko — tactile, token-efficient Windows screen companion & MCP bridge"
 edition = "2021"
 

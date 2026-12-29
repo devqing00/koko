@@ -9,7 +9,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !define APP_NAME "koko"
-!define APP_VERSION "2.3.1"
+!define APP_VERSION "2.3.2"
 !define APP_PUBLISHER "koko"
 !define APP_EXE "koko.exe"
 !define DIST_DIR "/home/antigravity/koko/dist-windows"

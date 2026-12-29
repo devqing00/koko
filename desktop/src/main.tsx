@@ -8,6 +8,17 @@ import '@fontsource/jetbrains-mono/700.css';
 import './styles.css';
 import './onboarding.css';
 
+const docEl = document.documentElement;
+docEl.dataset.tauri = '__TAURI_INTERNALS__' in window ? 'true' : 'false';
+const hash = (window.location.hash || '').toLowerCase();
+docEl.dataset.route = hash.startsWith('#settings')
+  ? 'settings'
+  : hash.startsWith('#card')
+    ? 'card'
+    : hash.startsWith('#lasso')
+      ? 'lasso'
+      : 'hud';
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

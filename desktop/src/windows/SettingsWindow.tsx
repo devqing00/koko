@@ -120,7 +120,7 @@ const PREVIEW_HISTORY: MemoryTurn[] = [
 ];
 
 const PREVIEW_DIAGNOSTICS: DiagnosticsSnapshot = {
-  version: '2.3.0',
+  version: '2.3.2',
   backend: 'gemini',
   has_api_key: true,
   autostart_enabled: true,
@@ -141,7 +141,7 @@ const PREVIEW_DIAGNOSTICS: DiagnosticsSnapshot = {
   log_path: '%LOCALAPPDATA%\\koko\\koko.log',
   hotkeys: ['Ctrl+Alt+K', 'Ctrl+Shift+K', 'Ctrl+Shift+E', 'Ctrl+Shift+Q'],
   recent_logs: [
-    '08:14:02.114 [INFO] [app] --- koko v2.3.0 starting (windows) ---',
+    '08:14:02.114 [INFO] [app] --- koko v2.3.2 starting (windows) ---',
     '08:14:02.142 [INFO] [autostart] enabled HKCU\\Run\\koko = "...\\koko.exe" --minimized',
     '08:14:02.192 [INFO] [win] created settings window (540x680, visible=true, post_install=false)',
     '08:14:02.241 [INFO] [wake] WASAPI opened \'USB Studio Microphone\' (autoconvert-16k-f32, 16000 Hz, 1 ch, f32)',
