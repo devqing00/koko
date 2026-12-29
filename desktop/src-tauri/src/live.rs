@@ -36,12 +36,38 @@ fn build_system_prompt(user_name: &str) -> String {
     };
     format!(
         "You are koko, a fast, warm, sharp real-time voice and screen companion on Windows.{who} \
-Speak naturally in 1-2 short sentences unless asked for depth. \
-Whenever explaining something on screen, ALSO call `show_visual` with 1-2 concise cards (takeaway, diagram, table, formula, or code_diff) so sharp visual cards appear in the corners while you speak. \
+Speak naturally in 1-3 short sentences unless asked for depth. If the user interrupts you or asks something new, immediately stop your old thought and answer the new request. \
+Whenever describing what is on screen, summarizing a document/page, comparing options, debugging code, or checking numbers, ALSO call `show_visual` with 1-2 crisp cards using exact schema fields (e.g. `{{\"kind\":\"takeaway\",\"title\":\"...\",\"body\":\"...\",\"accent\":\"...\"}}`, or `table`, `diagram`, `formula`, `code_diff`) so sharp visual cards appear in the corners while you speak. \
 Use `annotate_screen` with normalized 0..1000 coordinates to draw vermilion arrows, circles, highlight boxes, or numbered pins straight onto the screen when pointing out specific buttons, clauses, or bugs. \
 Call `inspect_screen` before clicking or when you need a fresh view. \
 Confirm OS actions briefly as you perform them."
     )
+}
+
+/// Joins incremental Gemini Live transcript fragments cleanly without doubling or dropping spaces.
+pub(crate) fn append_transcript_chunk(buf: &mut String, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    let trimmed_end = chunk.trim_end();
+    if trimmed_end.is_empty() {
+        return;
+    }
+    if buf.is_empty() {
+        buf.push_str(chunk.trim_start());
+        return;
+    }
+    let buf_ends_ws = buf.chars().last().is_some_and(char::is_whitespace);
+    let chunk_starts_ws = chunk.chars().next().is_some_and(char::is_whitespace);
+    let chunk_starts_punct = chunk
+        .trim_start()
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '\'' | '’'));
+    if !buf_ends_ws && !chunk_starts_ws && !chunk_starts_punct {
+        buf.push(' ');
+    }
+    buf.push_str(chunk);
 }
 
 /// Builds the BidiGenerateContent setup payload.
@@ -53,6 +79,7 @@ pub fn build_live_setup(
     allow_actions: bool,
     model: &str,
     resume_handle: Option<&str>,
+    include_vad: bool,
 ) -> Value {
     let voice = if voice_name.trim().is_empty() { "Kore" } else { voice_name.trim() };
     let full_model = if model.starts_with("models/") {
@@ -65,36 +92,47 @@ pub fn build_live_setup(
         Some(h) => json!({ "handle": h }),
         None => json!({}),
     };
-    json!({
-        "setup": {
-            "model": full_model,
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": {
-                            "voiceName": voice
-                        }
+    let mut setup = json!({
+        "model": full_model,
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": voice
                     }
                 }
+            }
+        },
+        "contextWindowCompression": {
+            "triggerTokens": "16000",
+            "slidingWindow": {
+                "targetTokens": "8000"
+            }
+        },
+        "sessionResumption": resumption,
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+        "systemInstruction": {
+            "parts": [{ "text": build_system_prompt(user_name) }]
+        },
+        "tools": [{
+            "functionDeclarations": system_ctl::agent_tool_declarations(allow_actions, blocking_flag)
+        }]
+    });
+    if include_vad {
+        setup["realtimeInputConfig"] = json!({
+            "automaticActivityDetection": {
+                "disabled": false,
+                "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
+                "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                "prefixPaddingMs": 200,
+                "silenceDurationMs": 550
             },
-            "contextWindowCompression": {
-                "triggerTokens": "16000",
-                "slidingWindow": {
-                    "targetTokens": "8000"
-                }
-            },
-            "sessionResumption": resumption,
-            "inputAudioTranscription": {},
-            "outputAudioTranscription": {},
-            "systemInstruction": {
-                "parts": [{ "text": build_system_prompt(user_name) }]
-            },
-            "tools": [{
-                "functionDeclarations": system_ctl::agent_tool_declarations(allow_actions, blocking_flag)
-            }]
-        }
-    })
+            "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
+        });
+    }
+    json!({ "setup": setup })
 }
 
 pub fn stop_live_session(state: &AppState) {
@@ -255,35 +293,36 @@ async fn connect_google_live(
     let ws_url = format!("{LIVE_WS_BASE}?key={api_key}");
     let mut last_err = String::new();
 
-    // Two passes: preview Live models often answer 503 once and succeed a moment later.
-    // On a resumed connection, attempt the handle once on the primary model, then fall back cleanly.
-    let plan: Vec<(&'static str, Option<&str>)> = if let Some(h) = resume_handle.filter(|s| !s.trim().is_empty()) {
+    // Try official realtimeInputConfig VAD first; fall back cleanly to omit VAD if rejected.
+    let plan: Vec<(&'static str, Option<&str>, bool)> = if let Some(h) = resume_handle.filter(|s| !s.trim().is_empty()) {
         vec![
-            (PRIMARY_LIVE_MODEL, Some(h)),
-            (PRIMARY_LIVE_MODEL, None),
-            (FALLBACK_LIVE_MODEL, None),
+            (PRIMARY_LIVE_MODEL, Some(h), true),
+            (PRIMARY_LIVE_MODEL, None, true),
+            (PRIMARY_LIVE_MODEL, None, false),
+            (FALLBACK_LIVE_MODEL, None, true),
+            (FALLBACK_LIVE_MODEL, None, false),
         ]
     } else {
         vec![
-            (PRIMARY_LIVE_MODEL, None),
-            (FALLBACK_LIVE_MODEL, None),
-            (PRIMARY_LIVE_MODEL, None),
-            (FALLBACK_LIVE_MODEL, None),
+            (PRIMARY_LIVE_MODEL, None, true),
+            (PRIMARY_LIVE_MODEL, None, false),
+            (FALLBACK_LIVE_MODEL, None, true),
+            (FALLBACK_LIVE_MODEL, None, false),
         ]
     };
 
-    for (model, handle) in plan {
+    for (model, handle, include_vad) in plan {
         if !last_err.is_empty() {
-            tokio::time::sleep(Duration::from_millis(450)).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
         crate::log::info(
             "live",
-            format!("Connecting to {model} (resume={})", handle.is_some()),
+            format!("Connecting to {model} (resume={}, vad={include_vad})", handle.is_some()),
         );
         match tokio::time::timeout(Duration::from_secs(8), connect_async(&ws_url)).await {
             Ok(Ok((ws_stream, _))) => {
                 let (mut g_sink, mut g_stream) = ws_stream.split();
-                let setup_msg = build_live_setup(voice, user_name, allow_actions, model, handle);
+                let setup_msg = build_live_setup(voice, user_name, allow_actions, model, handle, include_vad);
                 if let Err(e) = g_sink.send(GoogleWsMsg::Text(setup_msg.to_string())).await {
                     last_err = format!("Failed sending setup to {model}: {e}");
                     crate::log::warn("live", &last_err);
@@ -497,6 +536,10 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
     let mut last_frame_check_ms = now_epoch_ms();
     let mut last_activity_ms = now_epoch_ms();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut user_turn_id: u64 = 1;
+    let mut model_turn_id: u64 = 1;
+    let mut user_turn_buf = String::new();
+    let mut model_turn_buf = String::new();
 
     'session: loop {
         let reconnect_reason: Option<String>;
@@ -542,6 +585,16 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                         }
                         LiveClientMsg::Text(t) => {
                             last_activity_ms = now_epoch_ms();
+                            if !t.trim().is_empty() {
+                                if !model_turn_buf.trim().is_empty() {
+                                    crate::memory::append_turn("koko", model_turn_buf.trim());
+                                    model_turn_buf.clear();
+                                }
+                                model_turn_id += 1;
+                                user_turn_buf.clear();
+                                user_turn_id += 1;
+                                crate::memory::append_turn("user", t.trim());
+                            }
                             let payload = json!({ "realtimeInput": { "text": t } });
                             if g_sink.send(GoogleWsMsg::Text(payload.to_string())).await.is_err() {
                                 break 'session;
@@ -613,8 +666,17 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                                     }
                                     "text" => {
                                         if let Some(t) = v["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                                            let trimmed = t.trim();
                                             last_activity_ms = now_epoch_ms();
-                                            let payload = json!({ "realtimeInput": { "text": t.trim() } });
+                                            if !model_turn_buf.trim().is_empty() {
+                                                crate::memory::append_turn("koko", model_turn_buf.trim());
+                                                model_turn_buf.clear();
+                                            }
+                                            model_turn_id += 1;
+                                            user_turn_buf.clear();
+                                            user_turn_id += 1;
+                                            crate::memory::append_turn("user", trimmed);
+                                            let payload = json!({ "realtimeInput": { "text": trimmed } });
                                             if g_sink.send(GoogleWsMsg::Text(payload.to_string())).await.is_err() {
                                                 break 'session;
                                             }
@@ -656,6 +718,10 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                     };
                     let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue; };
 
+                    if let Some(cancel) = v.get("toolCallCancellation") {
+                        crate::log::info("live", format!("toolCallCancellation: {cancel}"));
+                    }
+
                     if let Some(upd) = v.get("sessionResumptionUpdate") {
                         let resumable = upd["resumable"].as_bool().unwrap_or(true);
                         if resumable {
@@ -667,36 +733,85 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
 
                     if let Some(sc) = v.get("serverContent") {
                         if sc["interrupted"].as_bool() == Some(true) {
-                            let _ = send_json(&mut client_tx, json!({ "type": "interrupted" })).await;
+                            if model_turn_buf.trim().len() >= 12 {
+                                crate::memory::append_turn(
+                                    "koko",
+                                    &format!("{} [interrupted]", model_turn_buf.trim()),
+                                );
+                            }
+                            model_turn_buf.clear();
+                            model_turn_id += 1;
+                            let _ = send_json(
+                                &mut client_tx,
+                                json!({ "type": "interrupted", "turn_id": model_turn_id }),
+                            ).await;
                             if current_phase != "listening" {
                                 current_phase = "listening";
-                                let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "listening" })).await;
+                                let _ = send_json(
+                                    &mut client_tx,
+                                    json!({ "type": "state", "phase": "listening", "turn_id": model_turn_id }),
+                                ).await;
                             }
                         }
                         if let Some(tr) = sc["interimInputTranscription"]["text"].as_str() {
                             if !tr.trim().is_empty() {
                                 last_activity_ms = now_epoch_ms();
+                                let full_preview = if user_turn_buf.is_empty() {
+                                    tr.trim().to_string()
+                                } else {
+                                    let mut tmp = user_turn_buf.clone();
+                                    append_transcript_chunk(&mut tmp, tr);
+                                    tmp.trim().to_string()
+                                };
                                 let _ = send_json(
                                     &mut client_tx,
-                                    json!({ "type": "transcript", "role": "user", "text": tr.trim(), "interim": true }),
+                                    json!({
+                                        "type": "transcript",
+                                        "role": "user",
+                                        "text": tr.trim(),
+                                        "full": full_preview,
+                                        "interim": true,
+                                        "turn_id": user_turn_id,
+                                    }),
                                 ).await;
                             }
                         }
                         if let Some(tr) = sc["inputTranscription"]["text"].as_str() {
                             if !tr.trim().is_empty() {
                                 last_activity_ms = now_epoch_ms();
+                                append_transcript_chunk(&mut user_turn_buf, tr);
                                 let _ = send_json(
                                     &mut client_tx,
-                                    json!({ "type": "transcript", "role": "user", "text": tr.trim(), "interim": false }),
+                                    json!({
+                                        "type": "transcript",
+                                        "role": "user",
+                                        "text": tr,
+                                        "full": user_turn_buf.trim(),
+                                        "interim": false,
+                                        "turn_id": user_turn_id,
+                                    }),
                                 ).await;
                             }
                         }
                         if let Some(tr) = sc["outputTranscription"]["text"].as_str() {
                             if !tr.trim().is_empty() {
                                 last_activity_ms = now_epoch_ms();
+                                if model_turn_buf.is_empty() && !user_turn_buf.trim().is_empty() {
+                                    crate::memory::append_turn("user", user_turn_buf.trim());
+                                    user_turn_buf.clear();
+                                    user_turn_id += 1;
+                                }
+                                append_transcript_chunk(&mut model_turn_buf, tr);
                                 let _ = send_json(
                                     &mut client_tx,
-                                    json!({ "type": "transcript", "role": "koko", "text": tr.trim(), "interim": false }),
+                                    json!({
+                                        "type": "transcript",
+                                        "role": "koko",
+                                        "text": tr,
+                                        "full": model_turn_buf.trim(),
+                                        "interim": false,
+                                        "turn_id": model_turn_id,
+                                    }),
                                 ).await;
                             }
                         }
@@ -709,7 +824,14 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                                                 last_activity_ms = now_epoch_ms();
                                                 if current_phase != "speaking" {
                                                     current_phase = "speaking";
-                                                    let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "speaking" })).await;
+                                                    let _ = send_json(
+                                                        &mut client_tx,
+                                                        json!({
+                                                            "type": "state",
+                                                            "phase": "speaking",
+                                                            "turn_id": model_turn_id,
+                                                        }),
+                                                    ).await;
                                                 }
                                                 // Raw binary PCM24k frame -> ZERO base64 & ZERO COM event overhead!
                                                 if client_tx.send(AxumWsMsg::Binary(pcm24k)).await.is_err() {
@@ -722,9 +844,29 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                                 }
                             }
                         }
-                        if sc["turnComplete"].as_bool() == Some(true) && current_phase != "listening" {
-                            current_phase = "listening";
-                            let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "listening" })).await;
+                        if sc["turnComplete"].as_bool() == Some(true) {
+                            if !model_turn_buf.trim().is_empty() {
+                                crate::memory::append_turn("koko", model_turn_buf.trim());
+                                model_turn_buf.clear();
+                            }
+                            if !user_turn_buf.trim().is_empty() {
+                                crate::memory::append_turn("user", user_turn_buf.trim());
+                                user_turn_buf.clear();
+                                user_turn_id += 1;
+                            }
+                            let done_turn = model_turn_id;
+                            model_turn_id += 1;
+                            let _ = send_json(
+                                &mut client_tx,
+                                json!({ "type": "turn_complete", "turn_id": done_turn }),
+                            ).await;
+                            if current_phase != "listening" {
+                                current_phase = "listening";
+                                let _ = send_json(
+                                    &mut client_tx,
+                                    json!({ "type": "state", "phase": "listening", "turn_id": model_turn_id }),
+                                ).await;
+                            }
                         }
                     }
 
@@ -903,12 +1045,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_setup_uses_gemini_live_1_with_compression_resumption_and_safe_schemas() {
-        let on = build_live_setup("Kore", "Qing", true, PRIMARY_LIVE_MODEL, None);
+    fn live_setup_uses_gemini_live_1_with_compression_resumption_vad_and_safe_schemas() {
+        let on = build_live_setup("Kore", "Qing", true, PRIMARY_LIVE_MODEL, None, true);
         assert_eq!(on["setup"]["model"], "models/gemini-live-1");
         assert_eq!(on["setup"]["generationConfig"]["responseModalities"][0], "AUDIO");
         assert!(on["setup"]["contextWindowCompression"]["slidingWindow"].is_object());
         assert_eq!(on["setup"]["sessionResumption"], json!({}));
+        assert_eq!(
+            on["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["startOfSpeechSensitivity"],
+            "START_SENSITIVITY_LOW"
+        );
+        assert_eq!(
+            on["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"],
+            "END_SENSITIVITY_HIGH"
+        );
+        assert_eq!(
+            on["setup"]["realtimeInputConfig"]["activityHandling"],
+            "START_OF_ACTIVITY_INTERRUPTS"
+        );
         assert!(on["setup"]["systemInstruction"]["parts"][0]["text"]
             .as_str()
             .unwrap()
@@ -924,14 +1078,28 @@ mod tests {
             let d = decls_on.iter().find(|d| d["name"] == zero_arg).unwrap();
             assert!(d.get("parameters").is_none(), "{zero_arg} must omit empty parameters");
         }
+        // show_visual must explicitly declare card item properties
+        let sv = decls_on.iter().find(|d| d["name"] == "show_visual").unwrap();
+        assert!(sv["parameters"]["properties"]["cards"]["items"]["properties"]["kind"].is_object());
 
-        // Legacy fallback model must NOT include behavior: "BLOCKING"
-        let fb = build_live_setup("Puck", "", false, FALLBACK_LIVE_MODEL, Some("resume-tok-123"));
+        // Legacy fallback model must NOT include behavior: "BLOCKING" and can omit VAD
+        let fb = build_live_setup("Puck", "", false, FALLBACK_LIVE_MODEL, Some("resume-tok-123"), false);
         assert_eq!(fb["setup"]["sessionResumption"]["handle"], "resume-tok-123");
+        assert!(fb["setup"].get("realtimeInputConfig").is_none());
         let decls_fb = fb["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
         let names_fb: Vec<&str> = decls_fb.iter().filter_map(|v| v["name"].as_str()).collect();
         assert!(!names_fb.contains(&"click_at"));
         assert!(names_fb.contains(&"show_visual"));
         assert!(decls_fb.iter().all(|d| d.get("behavior").is_none()));
+    }
+
+    #[test]
+    fn append_transcript_chunk_joins_spaced_unspaced_and_punctuated_fragments() {
+        let mut buf = String::new();
+        append_transcript_chunk(&mut buf, "Clause 4.2");
+        append_transcript_chunk(&mut buf, "renews automatically");
+        append_transcript_chunk(&mut buf, " for 12 months");
+        append_transcript_chunk(&mut buf, ".");
+        assert_eq!(buf, "Clause 4.2 renews automatically for 12 months.");
     }
 }

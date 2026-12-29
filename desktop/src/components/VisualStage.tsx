@@ -26,28 +26,58 @@ export function VisualStage({ deck, dockRect, layout = 'auto', onAction, onFocus
     deck.cards.map(() => false)
   );
   const [topIdx, setTopIdx] = useState(-1);
+  const [vpSize, setVpSize] = useState<{ w: number; h: number }>(() => ({
+    w: typeof window === 'undefined' ? 1280 : window.innerWidth,
+    h: typeof window === 'undefined' ? 800 : window.innerHeight,
+  }));
   const dragRef = useRef<{ idx: number; sx: number; sy: number; ox: number; oy: number } | null>(null);
 
   useLayoutEffect(() => {
+    const onResize = () => setVpSize({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useLayoutEffect(() => {
     const els = Array.from(stageRef.current?.querySelectorAll<HTMLElement>('.v-card') ?? []);
-    const sizes = els.map((el) => ({ w: el.offsetWidth || 356, h: el.offsetHeight || 200 }));
-    const vp = { w: window.innerWidth, h: window.innerHeight };
+    const sizes = els.map((el) => ({ w: el.offsetWidth || 336, h: el.offsetHeight || 200 }));
+    const vp = vpSize;
     const avoidRect = dockRect ?? { x: vp.w - 420, y: vp.h - 76, w: 392, h: 48 };
     if (layout === 'right-stack') {
-      // Deterministic editorial stack: right column first, overflow aligns under the anchor window.
-      const gap = 16;
-      const top = 74;
-      const limit = avoidRect.y - 24;
+      // Right margin stays clear of centered HUD down the full screen height at >=1280px;
+      // overflow cards spill cleanly into the left column below the mock window without overlapping.
+      const gap = 14;
+      const top = 66;
+      const bottomEdge = vp.h - 16;
       const out: { x: number; y: number }[] = [];
       let yRight = top;
-      let yLeft = deck.anchorRect ? deck.anchorRect.y + deck.anchorRect.h + 24 : top;
+      const rightX = Math.max(18, vp.w - 18 - (sizes[0]?.w || 336));
+      const rightClearOfHud = rightX >= avoidRect.x + avoidRect.w + 8;
+      const rightLimit = rightClearOfHud ? bottomEdge : Math.min(bottomEdge, avoidRect.y - 16);
+      let yLeft = deck.anchorRect ? Math.min(deck.anchorRect.y + deck.anchorRect.h + 18, vp.h - 210) : top;
+      const leftX = 18;
+
       for (const s of sizes) {
-        if (yRight + s.h <= limit || out.length === 0) {
-          out.push({ x: vp.w - 20 - s.w, y: yRight });
+        const curRightX = Math.max(18, vp.w - 18 - s.w);
+        if (yRight + s.h <= rightLimit || out.length === 0) {
+          out.push({ x: curRightX, y: yRight });
           yRight += s.h + gap;
         } else {
-          out.push({ x: 20, y: Math.max(top, Math.min(yLeft, vp.h - s.h - 24)) });
-          yLeft += s.h + gap;
+          // If left column would overflow below bottomEdge, shift up from bottom so cards never stack atop each other
+          const prevLeftBottom = yLeft;
+          const maxTop = bottomEdge - s.h;
+          const placedY = Math.max(top, Math.min(prevLeftBottom, maxTop));
+          if (out.length > 0 && prevLeftBottom > maxTop) {
+            // Stack upward gently inside left column starting from top if two cards spill
+            const leftSpillIdx = out.filter((p) => p.x === leftX).length;
+            if (leftSpillIdx > 0) {
+              out.push({ x: leftX, y: Math.max(top, top + leftSpillIdx * (s.h + gap)) });
+              yLeft = Math.max(top, top + (leftSpillIdx + 1) * (s.h + gap));
+              continue;
+            }
+          }
+          out.push({ x: leftX, y: placedY });
+          yLeft = placedY + s.h + gap;
         }
       }
       setPositions(out);
@@ -56,7 +86,7 @@ export function VisualStage({ deck, dockRect, layout = 'auto', onAction, onFocus
     }
     setOffsets(deck.cards.map(() => ({ x: 0, y: 0 })));
     setDismissed(deck.cards.map(() => false));
-  }, [deck.id]);
+  }, [deck.id, vpSize.w, vpSize.h, dockRect?.w, dockRect?.x, dockRect?.y]);
 
   const startDrag = (idx: number) => (e: PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return;

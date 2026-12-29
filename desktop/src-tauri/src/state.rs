@@ -95,8 +95,10 @@ pub struct AppSettings {
     pub onboarding_complete: bool,
     #[serde(default = "default_true")]
     pub wake_word_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub start_with_windows: bool,
+    #[serde(default = "default_true")]
+    pub wake_allow_solo: bool,
     #[serde(default = "default_backend")]
     pub ai_backend: String, // "auto" | "antigravity" | "gemini"
     #[serde(default)]
@@ -140,7 +142,8 @@ impl Default for AppSettings {
             user_name: String::new(),
             onboarding_complete: false,
             wake_word_enabled: true,
-            start_with_windows: false,
+            start_with_windows: true,
+            wake_allow_solo: true,
             ai_backend: default_backend(),
             agy_model: String::new(),
             model_tier: ModelTier::Saver,
@@ -407,6 +410,7 @@ pub struct AppState {
     pub live_tx: Mutex<Option<UnboundedSender<crate::live::LiveClientMsg>>>,
     pub agy_daemon: tokio::sync::Mutex<Option<crate::agy::AgyDaemon>>,
     pub card_heights: Mutex<[f64; 3]>,
+    pub hud_height: Mutex<f64>,
 }
 
 impl AppState {
@@ -428,6 +432,7 @@ impl AppState {
             live_tx: Mutex::new(None),
             agy_daemon: tokio::sync::Mutex::new(None),
             card_heights: Mutex::new([220.0; 3]),
+            hud_height: Mutex::new(196.0),
         })
     }
 

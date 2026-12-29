@@ -196,34 +196,11 @@ pub fn execute_agent_tool(
             }
         }
         "show_visual" => {
-            let mut deck = if args.get("cards").is_some() {
-                args.clone()
-            } else {
-                json!({
-                    "topic": args["topic"].as_str().unwrap_or("Visual Note"),
-                    "say": args["say"].as_str().unwrap_or(""),
-                    "cards": args["cards"].as_array().cloned().unwrap_or_default()
-                })
-            };
-            let card_count = deck["cards"].as_array().map(|a| a.len()).unwrap_or(0);
+            let mut deck = normalize_deck(args.clone());
             if let Some(obj) = deck.as_object_mut() {
-                obj.entry("id").or_insert_with(|| json!(uuid::Uuid::new_v4().to_string()));
                 obj.insert("source".into(), json!("gemini"));
-                if let Some(arr) = obj.get_mut("cards").and_then(|c| c.as_array_mut()) {
-                    for card in arr.iter_mut() {
-                        if card["kind"] == "diagram" {
-                            if let Some(nodes) = card.get_mut("nodes").and_then(|n| n.as_array_mut()) {
-                                for (idx, node) in nodes.iter_mut().enumerate() {
-                                    if let Some(nobj) = node.as_object_mut() {
-                                        nobj.entry("id").or_insert_with(|| json!((idx + 1).to_string()));
-                                        nobj.entry("detail").or_insert_with(|| json!(""));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
+            let card_count = deck["cards"].as_array().map(|a| a.len()).unwrap_or(0);
             if let Ok(mut active) = state.active_deck.lock() {
                 *active = Some(deck.clone());
             }
@@ -376,6 +353,331 @@ pub fn execute_agent_tool(
     }
 }
 
+/// Bulletproof normalizer ensuring Gemini Live, REST ask_koko, and MCP decks ALWAYS render rich cards.
+pub fn normalize_deck(raw: Value) -> Value {
+    let topic = raw["topic"]
+        .as_str()
+        .or_else(|| raw["title"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Visual Note")
+        .to_string();
+    let say = raw["say"]
+        .as_str()
+        .or_else(|| raw["summary"].as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let id = raw["id"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let source = raw["source"].as_str().unwrap_or("gemini").to_string();
+    let checked = raw["checked_by_code"].as_bool().unwrap_or(false);
+
+    let raw_cards = raw["cards"].as_array().cloned().unwrap_or_default();
+    let mut cards = Vec::new();
+
+    let to_text = |v: &Value| -> String {
+        match v {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|x| match x {
+                    Value::String(s) if !s.trim().is_empty() => Some(format!("• {}", s.trim())),
+                    Value::Number(n) => Some(format!("• {n}")),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        }
+    };
+
+    for item in raw_cards.into_iter().take(3) {
+        let Some(obj) = item.as_object() else {
+            if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                cards.push(json!({
+                    "kind": "takeaway",
+                    "title": topic,
+                    "body": s.trim(),
+                }));
+            }
+            continue;
+        };
+
+        let title = obj
+            .get("title")
+            .or_else(|| obj.get("heading"))
+            .or_else(|| obj.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&topic)
+            .to_string();
+
+        let raw_kind = obj
+            .get("kind")
+            .or_else(|| obj.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        let kind = match raw_kind.as_str() {
+            "takeaway" | "summary" | "note" | "card" | "key_takeaway" => "takeaway",
+            "diagram" | "flow" | "timeline" | "bars" | "chart" => "diagram",
+            "table" | "comparison" => "table",
+            "formula" | "math" | "calc" => "formula",
+            "code_diff" | "diff" | "code" => "code_diff",
+            _ if obj.contains_key("before") || obj.contains_key("after") => "code_diff",
+            _ if obj.contains_key("columns") || obj.contains_key("rows") => "table",
+            _ if obj.contains_key("expression") && obj.contains_key("vars") => "formula",
+            _ if obj.contains_key("nodes") => "diagram",
+            _ => "takeaway",
+        };
+
+        let make_takeaway = || {
+            let body_cand = obj
+                .get("body")
+                .or_else(|| obj.get("content"))
+                .or_else(|| obj.get("text"))
+                .or_else(|| obj.get("summary"))
+                .or_else(|| obj.get("description"))
+                .or_else(|| obj.get("points"))
+                .or_else(|| obj.get("bullets"))
+                .map(to_text)
+                .unwrap_or_default();
+            let body = if !body_cand.is_empty() {
+                body_cand
+            } else if !say.is_empty() {
+                say.clone()
+            } else {
+                title.clone()
+            };
+            let accent = obj
+                .get("accent")
+                .or_else(|| obj.get("badge"))
+                .or_else(|| obj.get("callout"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut c = json!({
+                "kind": "takeaway",
+                "title": title,
+                "body": body,
+            });
+            if let Some(a) = accent {
+                c["accent"] = json!(a);
+            }
+            c
+        };
+
+        let normalized = match kind {
+            "diagram" => {
+                let variant = match obj
+                    .get("variant")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(raw_kind.as_str())
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "timeline" => "timeline",
+                    "bars" | "chart" => "bars",
+                    "annotated" => "annotated",
+                    _ => "flow",
+                };
+                let nodes: Vec<Value> = obj
+                    .get("nodes")
+                    .and_then(|n| n.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .filter_map(|(i, n)| {
+                                let no = n.as_object()?;
+                                let label = no
+                                    .get("label")
+                                    .or_else(|| no.get("title"))
+                                    .or_else(|| no.get("name"))
+                                    .map(to_text)
+                                    .unwrap_or_default();
+                                if label.is_empty() {
+                                    return None;
+                                }
+                                let detail = no
+                                    .get("detail")
+                                    .or_else(|| no.get("description"))
+                                    .or_else(|| no.get("text"))
+                                    .map(to_text)
+                                    .unwrap_or_default();
+                                let mut out = json!({
+                                    "id": no.get("id").map(to_text).filter(|s| !s.is_empty()).unwrap_or_else(|| (i + 1).to_string()),
+                                    "label": label,
+                                    "detail": detail,
+                                });
+                                if let Some(val) = no.get("value").and_then(|v| v.as_f64()) {
+                                    out["value"] = json!(val);
+                                }
+                                if let Some(hl) = no.get("highlight").and_then(|v| v.as_bool()) {
+                                    out["highlight"] = json!(hl);
+                                }
+                                Some(out)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if nodes.is_empty() {
+                    make_takeaway()
+                } else {
+                    json!({
+                        "kind": "diagram",
+                        "variant": variant,
+                        "title": title,
+                        "nodes": nodes,
+                    })
+                }
+            }
+            "table" => {
+                let columns: Vec<String> = obj
+                    .get("columns")
+                    .and_then(|c| c.as_array())
+                    .map(|arr| arr.iter().map(to_text).filter(|s| !s.is_empty()).collect())
+                    .unwrap_or_default();
+                let rows: Vec<Vec<String>> = obj
+                    .get("rows")
+                    .and_then(|r| r.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|row| {
+                                row.as_array()
+                                    .map(|cells| cells.iter().map(to_text).collect::<Vec<_>>())
+                            })
+                            .filter(|r| !r.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if columns.is_empty() || rows.is_empty() {
+                    make_takeaway()
+                } else {
+                    let mut c = json!({
+                        "kind": "table",
+                        "title": title,
+                        "columns": columns,
+                        "rows": rows,
+                    });
+                    if let Some(hr) = obj.get("highlight_row").and_then(|v| v.as_i64()) {
+                        c["highlight_row"] = json!(hr);
+                    }
+                    c
+                }
+            }
+            "formula" => {
+                let expression = obj
+                    .get("expression")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let vars: Vec<Value> = obj
+                    .get("vars")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| {
+                                let vo = v.as_object()?;
+                                let name = vo.get("name").and_then(|s| s.as_str())?.trim();
+                                let min = vo.get("min").and_then(|n| n.as_f64()).unwrap_or(0.0);
+                                let max = vo.get("max").and_then(|n| n.as_f64()).unwrap_or(100.0);
+                                let def = vo.get("default").and_then(|n| n.as_f64()).unwrap_or((min + max) * 0.5);
+                                let step = vo.get("step").and_then(|n| n.as_f64()).filter(|&s| s > 0.0).unwrap_or(1.0);
+                                let mut out = json!({
+                                    "name": name,
+                                    "label": vo.get("label").and_then(|s| s.as_str()).unwrap_or(name),
+                                    "min": min,
+                                    "max": max.max(min + step),
+                                    "step": step,
+                                    "default": def.clamp(min, max.max(min + step)),
+                                });
+                                if let Some(u) = vo.get("unit").and_then(|s| s.as_str()) {
+                                    out["unit"] = json!(u);
+                                }
+                                Some(out)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if expression.is_empty() || vars.is_empty() {
+                    make_takeaway()
+                } else {
+                    let display = obj
+                        .get("display")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(expression);
+                    let mut c = json!({
+                        "kind": "formula",
+                        "title": title,
+                        "expression": expression,
+                        "display": display,
+                        "vars": vars,
+                    });
+                    if let Some(u) = obj.get("unit").and_then(|s| s.as_str()) {
+                        c["unit"] = json!(u);
+                    }
+                    if let Some(n) = obj.get("note").and_then(|s| s.as_str()) {
+                        c["note"] = json!(n);
+                    }
+                    c
+                }
+            }
+            "code_diff" => {
+                let before = obj.get("before").map(to_text).unwrap_or_default();
+                let after = obj
+                    .get("after")
+                    .or_else(|| obj.get("code"))
+                    .map(to_text)
+                    .unwrap_or_default();
+                if before.is_empty() && after.is_empty() {
+                    make_takeaway()
+                } else {
+                    let mut c = json!({
+                        "kind": "code_diff",
+                        "title": title,
+                        "lang": obj.get("lang").and_then(|s| s.as_str()).unwrap_or("text"),
+                        "before": before,
+                        "after": after,
+                    });
+                    if let Some(n) = obj.get("note").and_then(|s| s.as_str()) {
+                        c["note"] = json!(n);
+                    }
+                    c
+                }
+            }
+            _ => make_takeaway(),
+        };
+        cards.push(normalized);
+    }
+
+    if cards.is_empty() && (!say.is_empty() || topic != "Visual Note") {
+        cards.push(json!({
+            "kind": "takeaway",
+            "title": topic,
+            "body": if say.is_empty() { topic.clone() } else { say.clone() },
+        }));
+    }
+
+    json!({
+        "id": id,
+        "topic": topic,
+        "say": say,
+        "checked_by_code": checked,
+        "source": source,
+        "cards": cards,
+    })
+}
+
 /// Compact tool declarations shared by Gemini Live 1 (`BidiGenerateContent`) and `gemini.rs` tool loop.
 pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<Value> {
     let add_behavior = |mut v: Value| {
@@ -391,13 +693,66 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
         })),
         add_behavior(json!({
             "name": "show_visual",
-            "description": "Show 1-3 crisp cards (takeaway, diagram, table, formula, code_diff) on Koko overlay.",
+            "description": "Show 1-3 crisp corner descriptor cards on the Koko overlay while explaining.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "topic": { "type": "STRING" },
-                    "say": { "type": "STRING" },
-                    "cards": { "type": "ARRAY", "items": { "type": "OBJECT" } }
+                    "topic": { "type": "STRING", "description": "Short 2-5 word headline" },
+                    "say": { "type": "STRING", "description": "Optional 1-sentence summary shown in HUD" },
+                    "cards": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "kind": { "type": "STRING", "enum": ["takeaway", "diagram", "table", "formula", "code_diff"] },
+                                "title": { "type": "STRING" },
+                                "body": { "type": "STRING", "description": "Takeaway text (newline bullets allowed with '- ')" },
+                                "accent": { "type": "STRING", "description": "Short highlight pill e.g. '+142% jump'" },
+                                "variant": { "type": "STRING", "enum": ["flow", "timeline", "bars"] },
+                                "nodes": {
+                                    "type": "ARRAY",
+                                    "items": {
+                                        "type": "OBJECT",
+                                        "properties": {
+                                            "id": { "type": "STRING" },
+                                            "label": { "type": "STRING" },
+                                            "value": { "type": "NUMBER" },
+                                            "detail": { "type": "STRING" },
+                                            "highlight": { "type": "BOOLEAN" }
+                                        },
+                                        "required": ["label"]
+                                    }
+                                },
+                                "columns": { "type": "ARRAY", "items": { "type": "STRING" } },
+                                "rows": { "type": "ARRAY", "items": { "type": "ARRAY", "items": { "type": "STRING" } } },
+                                "highlight_row": { "type": "INTEGER" },
+                                "expression": { "type": "STRING" },
+                                "display": { "type": "STRING" },
+                                "unit": { "type": "STRING" },
+                                "vars": {
+                                    "type": "ARRAY",
+                                    "items": {
+                                        "type": "OBJECT",
+                                        "properties": {
+                                            "name": { "type": "STRING" },
+                                            "label": { "type": "STRING" },
+                                            "min": { "type": "NUMBER" },
+                                            "max": { "type": "NUMBER" },
+                                            "step": { "type": "NUMBER" },
+                                            "default": { "type": "NUMBER" },
+                                            "unit": { "type": "STRING" }
+                                        },
+                                        "required": ["name", "min", "max", "default"]
+                                    }
+                                },
+                                "lang": { "type": "STRING" },
+                                "before": { "type": "STRING" },
+                                "after": { "type": "STRING" },
+                                "note": { "type": "STRING" }
+                            },
+                            "required": ["kind", "title"]
+                        }
+                    }
                 },
                 "required": ["topic", "cards"]
             }
@@ -421,7 +776,24 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "items": { "type": "ARRAY", "items": { "type": "OBJECT" } },
+                    "items": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "kind": { "type": "STRING", "enum": ["arrow", "circle", "box", "pin"] },
+                                "x": { "type": "NUMBER" },
+                                "y": { "type": "NUMBER" },
+                                "x2": { "type": "NUMBER" },
+                                "y2": { "type": "NUMBER" },
+                                "w": { "type": "NUMBER" },
+                                "h": { "type": "NUMBER" },
+                                "r": { "type": "NUMBER" },
+                                "label": { "type": "STRING" }
+                            },
+                            "required": ["kind", "x", "y"]
+                        }
+                    },
                     "ttl_sec": { "type": "INTEGER" }
                 },
                 "required": ["items"]
@@ -880,11 +1252,15 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
                 let set_res = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes));
                 let _ = RegCloseKey(hkey);
                 if set_res.is_err() {
-                    return Err(format!("RegSetValueExW failed: {set_res:?}"));
+                    let msg = format!("RegSetValueExW failed: {set_res:?}");
+                    crate::log::warn("autostart", &msg);
+                    return Err(msg);
                 }
+                crate::log::info("autostart", format!("enabled HKCU\\Run\\koko = {cmd_str}"));
             } else {
-                let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+                let del_res = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
                 let _ = RegCloseKey(hkey);
+                crate::log::info("autostart", format!("disabled HKCU\\Run\\koko (res={del_res:?})"));
             }
         }
         return Ok(());
@@ -896,32 +1272,59 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
-pub fn is_autostart_enabled() -> bool {
+pub fn autostart_command() -> Option<String> {
     #[cfg(windows)]
     {
         use windows::core::PCWSTR;
         use windows::Win32::System::Registry::{
-            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+            RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
         };
         let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
         let val_name: Vec<u16> = "koko".encode_utf16().chain(std::iter::once(0)).collect();
-        let mut hkey = HKEY::default();
+        let mut buf_bytes: u32 = 0;
         unsafe {
-            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, KEY_QUERY_VALUE, &mut hkey).is_err() {
-                return false;
+            let sz_status = RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(val_name.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut buf_bytes),
+            );
+            if sz_status.is_err() || buf_bytes < 2 {
+                return None;
             }
-            let ok = RegQueryValueExW(hkey, PCWSTR(val_name.as_ptr()), None, None, None, None).is_ok();
-            let _ = RegCloseKey(hkey);
-            return ok;
+            let mut wide = vec![0u16; (buf_bytes as usize).div_ceil(2)];
+            let mut actual = (wide.len() * 2) as u32;
+            let rd_status = RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(val_name.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(wide.as_mut_ptr() as *mut _),
+                Some(&mut actual),
+            );
+            if rd_status.is_err() {
+                return None;
+            }
+            let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+            let s = String::from_utf16_lossy(&wide[..end]).trim().to_string();
+            return if s.is_empty() { None } else { Some(s) };
         }
     }
     #[cfg(not(windows))]
     {
-        false
+        None
     }
+}
+
+pub fn is_autostart_enabled() -> bool {
+    autostart_command().is_some()
 }
 
 #[cfg(test)]
@@ -960,5 +1363,51 @@ mod tests {
         );
         assert_eq!(res_vis["ok"], true);
         assert_eq!(res_vis["cards"], 1);
+    }
+
+    #[test]
+    fn normalize_deck_coerces_loose_payloads_and_never_leaves_blank_cards() {
+        // 1. Loose summary card using `type` + `points` array + `badge`
+        let d1 = normalize_deck(json!({
+            "topic": "Clause 4.2",
+            "cards": [{ "type": "summary", "heading": "Auto-renew", "points": ["Locks 12 mo", "30d notice"], "badge": "+142%" }]
+        }));
+        assert_eq!(d1["cards"][0]["kind"], "takeaway");
+        assert_eq!(d1["cards"][0]["title"], "Auto-renew");
+        assert_eq!(d1["cards"][0]["accent"], "+142%");
+        assert!(d1["cards"][0]["body"].as_str().unwrap().contains("• Locks 12 mo"));
+
+        // 2. Empty diagram downgrades cleanly to takeaway instead of blank card
+        let d2 = normalize_deck(json!({
+            "topic": "Fallback Test",
+            "say": "Readable takeaway text.",
+            "cards": [{ "kind": "diagram", "title": "Empty Flow", "nodes": [] }]
+        }));
+        assert_eq!(d2["cards"][0]["kind"], "takeaway");
+        assert_eq!(d2["cards"][0]["body"], "Readable takeaway text.");
+
+        // 3. Empty cards array synthesizes 1 takeaway from topic + say
+        let d3 = normalize_deck(json!({
+            "topic": "Quick Tip",
+            "say": "Use Promise.all to run uploads concurrently.",
+            "cards": []
+        }));
+        assert_eq!(d3["cards"].as_array().unwrap().len(), 1);
+        assert_eq!(d3["cards"][0]["kind"], "takeaway");
+
+        // 4. Table stringifies numeric cells cleanly
+        let d4 = normalize_deck(json!({
+            "topic": "Pricing",
+            "cards": [{ "columns": ["Tier", "Cost"], "rows": [["Pro", 29]] }]
+        }));
+        assert_eq!(d4["cards"][0]["kind"], "table");
+        assert_eq!(d4["cards"][0]["rows"][0][1], "29");
+
+        // 5. Missing kind infers code_diff from before/after
+        let d5 = normalize_deck(json!({
+            "topic": "Fix",
+            "cards": [{ "title": "Parallel", "before": "for (x of xs) await f(x)", "after": "await Promise.all(xs.map(f))" }]
+        }));
+        assert_eq!(d5["cards"][0]["kind"], "code_diff");
     }
 }

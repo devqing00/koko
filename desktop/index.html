@@ -4,6 +4,20 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>koko — Windows Screen Companion</title>
+    <script>
+      (function () {
+        var d = document.documentElement;
+        d.dataset.tauri = '__TAURI_INTERNALS__' in window ? 'true' : 'false';
+        var h = (location.hash || '').toLowerCase();
+        d.dataset.route = h.indexOf('#settings') === 0
+          ? 'settings'
+          : h.indexOf('#card') === 0
+            ? 'card'
+            : h.indexOf('#lasso') === 0
+              ? 'lasso'
+              : 'hud';
+      })();
+    </script>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23FF4D1C'/%3E%3Cellipse cx='22' cy='32' rx='8' ry='10' fill='%2311100E'/%3E%3Cellipse cx='42' cy='32' rx='8' ry='10' fill='%2311100E'/%3E%3Ccircle cx='24' cy='29' r='3' fill='%23F7F3EA'/%3E%3Ccircle cx='44' cy='29' r='3' fill='%23F7F3EA'/%3E%3C/svg%3E" />
   </head>
   <body>

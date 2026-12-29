@@ -1,4 +1,4 @@
-; koko v2.2.0 — Modern Windows User-Level Installer (NSIS Unicode / LZMA)
+; koko v2.3.0 — Modern Windows User-Level Installer (NSIS Unicode / LZMA)
 ; Built cross-platform on Linux with makensis v3.09
 
 Unicode true
@@ -9,7 +9,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !define APP_NAME "koko"
-!define APP_VERSION "2.2.0"
+!define APP_VERSION "2.3.0"
 !define APP_PUBLISHER "koko"
 !define APP_EXE "koko.exe"
 !define DIST_DIR "/home/antigravity/koko/dist-windows"
@@ -34,10 +34,10 @@ BrandingText "koko — Windows Screen Companion"
 !define MUI_HEADERIMAGE_BITMAP "/home/antigravity/koko/desktop/installer/header.bmp"
 !define MUI_HEADERIMAGE_RIGHT
 !define MUI_WELCOMEPAGE_TITLE "Install koko"
-!define MUI_WELCOMEPAGE_TEXT "koko is a tiny companion that lives in your tray. Say $\"Hey koko$\" and it talks to you about whatever is on your screen, in real time.$\r$\n$\r$\nIncludes the offline neural wake-word model so Hey koko works out of the box with no extra download.$\r$\n$\r$\nThis installs for your account only. No administrator rights needed."
+!define MUI_WELCOMEPAGE_TEXT "koko is a tiny companion that lives in your tray. Say $\"Hey koko$\" or $\"koko$\" and it talks to you about whatever is on your screen, in real time.$\r$\n$\r$\nIncludes the offline neural wake-word model with AGC, noise filtering, and instant barge-in.$\r$\n$\r$\nThis installs for your account only. No administrator rights needed."
 !define MUI_COMPONENTSPAGE_SMALLDESC
 !define MUI_FINISHPAGE_TITLE "koko is installed"
-!define MUI_FINISHPAGE_TEXT "Launch koko to review your setup (name, Gemini key, mic check, voice, and offline wake word).$\r$\n$\r$\nAfter setup koko waits silently in the tray:$\r$\n   Say $\"Hey koko$\"  or  press Ctrl+Alt+K$\r$\n   Say $\"Stop koko$\" while speaking to dismiss"
+!define MUI_FINISHPAGE_TEXT "Launch koko to review your setup (name, Gemini key, mic check, voice, and offline wake word).$\r$\n$\r$\nAfter setup koko waits silently in the tray:$\r$\n   Say $\"Hey koko$\" / $\"koko$\"  or  press Ctrl+Alt+K$\r$\n   Say $\"Stop koko$\" while speaking to dismiss"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_PARAMETERS "--from-installer"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch koko now"

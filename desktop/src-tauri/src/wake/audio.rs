@@ -21,11 +21,11 @@ mod imp {
     use windows::core::PCWSTR;
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
-        eCapture, eConsole, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-        MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
+        eCapture, eCommunications, eConsole, IAudioCaptureClient, IAudioClient, IMMDevice,
+        IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+        AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
     };
     use windows::Win32::Media::Multimedia::{
         KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT,
@@ -180,6 +180,7 @@ mod imp {
             }
             let dev = enumerator
                 .GetDefaultAudioEndpoint(eCapture, eConsole)
+                .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications))
                 .map_err(|e| {
                     let code = e.code().0 as u32;
                     if code == 0x80070490 {
@@ -295,7 +296,7 @@ mod imp {
         let (device, mic_name) = open_device(preferred_id)?;
 
         unsafe {
-            let audio_client: IAudioClient = device
+            let mut audio_client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| friendly_wasapi_err(e.code().0 as u32))?;
 
@@ -311,7 +312,7 @@ mod imp {
 
             // 100 ms shared buffer in 100-ns units
             let hns_duration = 1_000_000i64;
-            let mix = if audio_client
+            let (mix, mode_label) = if audio_client
                 .Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
@@ -322,13 +323,20 @@ mod imp {
                 )
                 .is_ok()
             {
-                MixInfo {
-                    rate: TARGET_RATE,
-                    channels: 1,
-                    fmt: SampleFmt::F32,
-                    block_align: 4,
-                }
+                (
+                    MixInfo {
+                        rate: TARGET_RATE,
+                        channels: 1,
+                        fmt: SampleFmt::F32,
+                        block_align: 4,
+                    },
+                    "autoconvert-16k-f32",
+                )
             } else {
+                // Some Realtek/Bluetooth drivers refuse a second Initialize() on the same IAudioClient.
+                audio_client = device
+                    .Activate(CLSCTX_ALL, None)
+                    .map_err(|e| friendly_wasapi_err(e.code().0 as u32))?;
                 let mix_ptr = audio_client
                     .GetMixFormat()
                     .map_err(|e| friendly_wasapi_err(e.code().0 as u32))?;
@@ -343,7 +351,10 @@ mod imp {
                 );
                 CoTaskMemFree(Some(mix_ptr as *const c_void));
                 init_res.map_err(|e| friendly_wasapi_err(e.code().0 as u32))?;
-                info.ok_or_else(|| "Unsupported microphone sample format.".to_string())?
+                (
+                    info.ok_or_else(|| "Unsupported microphone sample format.".to_string())?,
+                    "native-mix-resample",
+                )
             };
 
             let capture: IAudioCaptureClient = audio_client
@@ -353,6 +364,18 @@ mod imp {
             audio_client
                 .Start()
                 .map_err(|e| friendly_wasapi_err(e.code().0 as u32))?;
+            let fmt_name = match mix.fmt {
+                SampleFmt::F32 => "f32",
+                SampleFmt::I16 => "i16",
+                SampleFmt::I32 => "i32",
+            };
+            crate::log::info(
+                "wake",
+                format!(
+                    "WASAPI opened '{mic_name}' ({mode_label}, {} Hz, {} ch, {fmt_name})",
+                    mix.rate, mix.channels
+                ),
+            );
             on_opened(&mic_name);
 
             let mut resample_pos = 0.0f64;

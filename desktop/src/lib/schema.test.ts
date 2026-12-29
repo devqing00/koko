@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { estimateQueriesForCredit, evalMathExpr, placeVisualCards } from './schema';
+import { estimateQueriesForCredit, evalMathExpr, normalizeVisualCard, placeVisualCards } from './schema';
 
 describe('evalMathExpr (zero-eval safe math parser)', () => {
   it('evaluates arithmetic, powers, functions, and variables accurately', () => {
@@ -37,6 +37,21 @@ describe('placeVisualCards collision solver', () => {
     }
     // Second card should not sit identically atop first card
     expect(Math.hypot(pos[0].x - pos[1].x, pos[0].y - pos[1].y)).toBeGreaterThan(80);
+  });
+});
+
+describe('normalizeVisualCard', () => {
+  it('coerces loose LLM fields and downgrades empty diagrams cleanly', () => {
+    const sum = normalizeVisualCard({ type: 'summary', heading: 'Renewal', points: ['12 mo lock', '30d opt-out'] });
+    expect(sum.kind).toBe('takeaway');
+    expect(sum.title).toBe('Renewal');
+    if (sum.kind === 'takeaway') expect(sum.body).toContain('• 12 mo lock');
+
+    const emptyDiag = normalizeVisualCard({ kind: 'diagram', title: 'Steps', nodes: [] }, 'Fallback');
+    expect(emptyDiag.kind).toBe('takeaway');
+
+    const inferredDiff = normalizeVisualCard({ title: 'Speed up', before: 'await a()', after: 'Promise.all([a()])' });
+    expect(inferredDiff.kind).toBe('code_diff');
   });
 });
 

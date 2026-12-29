@@ -26,6 +26,13 @@ pub const START_PHRASES: &[&str] = &[
     "hi koko",
     "okay koko",
     "ok koko",
+    "yo koko",
+];
+
+pub const SOLO_START_PHRASES: &[&str] = &[
+    "koko",
+    "coco",
+    "cocoa",
 ];
 
 pub const STOP_PHRASES: &[&str] = &[
@@ -43,6 +50,8 @@ pub struct WakeStatus {
     pub engine: String,
     pub mic_name: String,
     pub model_ready: bool,
+    pub input_rms: f32,
+    pub silent_warning: bool,
 }
 
 impl Default for WakeStatus {
@@ -53,6 +62,8 @@ impl Default for WakeStatus {
             engine: "Zipformer KWS (offline)".into(),
             mic_name: String::new(),
             model_ready: model::find_installed_model().is_some(),
+            input_rms: 0.0,
+            silent_warning: false,
         }
     }
 }
@@ -61,6 +72,7 @@ impl Default for WakeStatus {
 pub struct WakeConfig {
     pub mic_device: String,
     pub sensitivity: String,
+    pub allow_solo: bool,
 }
 
 static STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
@@ -102,7 +114,12 @@ pub fn set_level_streaming(enabled: bool) {
 }
 
 pub fn config_sig(cfg: &WakeConfig) -> String {
-    format!("{}|{}", cfg.mic_device.trim(), cfg.sensitivity.trim().to_ascii_lowercase())
+    format!(
+        "{}|{}|{}",
+        cfg.mic_device.trim(),
+        cfg.sensitivity.trim().to_ascii_lowercase(),
+        if cfg.allow_solo { "solo1" } else { "solo0" }
+    )
 }
 
 pub fn is_running_with(cfg: &WakeConfig) -> bool {
@@ -128,6 +145,18 @@ fn set_status(
     model_ready: bool,
     notify: &(dyn Fn(&WakeStatus) + Send + Sync),
 ) {
+    set_status_full(state, detail, mic_name, model_ready, 0.0, false, notify);
+}
+
+fn set_status_full(
+    state: &str,
+    detail: impl Into<String>,
+    mic_name: &str,
+    model_ready: bool,
+    input_rms: f32,
+    silent_warning: bool,
+    notify: &(dyn Fn(&WakeStatus) + Send + Sync),
+) {
     let d = detail.into();
     let s = WakeStatus {
         state: state.into(),
@@ -135,8 +164,13 @@ fn set_status(
         engine: "Zipformer KWS (offline)".into(),
         mic_name: mic_name.into(),
         model_ready,
+        input_rms,
+        silent_warning,
     };
-    crate::log::info("wake", format!("state={state} mic='{mic_name}' model={model_ready} {d}"));
+    crate::log::info(
+        "wake",
+        format!("state={state} mic='{mic_name}' model={model_ready} silent={silent_warning} {d}"),
+    );
     if let Ok(mut g) = STATUS.lock() {
         *g = Some(s.clone());
     }
@@ -223,11 +257,29 @@ pub fn start(
                     return;
                 }
 
-                let start_phrases: Vec<String> = START_PHRASES.iter().map(|s| (*s).to_string()).collect();
-                let stop_phrases: Vec<String> = STOP_PHRASES.iter().map(|s| (*s).to_string()).collect();
                 let threshold = kws::threshold_for_sensitivity(&cfg.sensitivity);
+                let solo_threshold = (threshold + 0.08).max(0.24);
+                let mut start_entries: Vec<(String, f32)> = START_PHRASES
+                    .iter()
+                    .map(|s| ((*s).to_string(), threshold))
+                    .collect();
+                if cfg.allow_solo {
+                    start_entries.extend(
+                        SOLO_START_PHRASES
+                            .iter()
+                            .map(|s| ((*s).to_string(), solo_threshold)),
+                    );
+                }
+                let stop_entries: Vec<(String, f32)> = STOP_PHRASES
+                    .iter()
+                    .map(|s| ((*s).to_string(), threshold))
+                    .collect();
 
-                let mut spotter = match kws::KeywordSpotter::load(&files, &start_phrases, &stop_phrases, threshold) {
+                let mut spotter = match kws::KeywordSpotter::load_weighted(
+                    &files,
+                    &start_entries,
+                    &stop_entries,
+                ) {
                     Ok(s) => s,
                     Err(e) => {
                         crate::log::err("wake", format!("KWS load failed: {e:#}"));
@@ -242,6 +294,11 @@ pub fn start(
                     }
                 };
 
+                let prompt_hint = if cfg.allow_solo {
+                    "Say “Hey koko” or “koko” anytime"
+                } else {
+                    "Say “Hey koko” anytime"
+                };
                 let mut last_fire = Instant::now() - Duration::from_secs(10);
                 let mut current_mic = String::new();
                 let mut rms_sq = 0.0f64;
@@ -251,6 +308,11 @@ pub fn start(
                 while !flag.load(Ordering::SeqCst) {
                     let on_status_ref = on_status.clone();
                     let mic_seen = Mutex::new(String::new());
+                    let session_start = Instant::now();
+                    let mut peak_rms = 0.0f32;
+                    let mut warned_silent = false;
+                    let mut last_diag = Instant::now();
+
                     let res = audio::run_capture_session(
                         &cfg.mic_device,
                         &flag,
@@ -260,23 +322,85 @@ pub fn start(
                             }
                             set_status(
                                 "listening",
-                                "Say “Hey koko” anytime",
+                                prompt_hint,
                                 mic_name,
                                 true,
                                 &*on_status_ref,
                             );
                         },
                         &mut |samples| {
-                            if LEVEL_STREAM.load(Ordering::Relaxed) {
-                                for &s in samples {
-                                    rms_sq += f64::from(s * s);
-                                    rms_n += 1;
+                            let mut chunk_sq = 0.0f64;
+                            for &s in samples {
+                                chunk_sq += f64::from(s * s);
+                            }
+                            let chunk_rms = (chunk_sq / samples.len().max(1) as f64).sqrt() as f32;
+                            if chunk_rms > peak_rms {
+                                peak_rms = chunk_rms;
+                            }
+
+                            if !warned_silent
+                                && session_start.elapsed() >= Duration::from_secs(4)
+                                && peak_rms < 0.00015
+                            {
+                                warned_silent = true;
+                                let mic_label = mic_seen
+                                    .lock()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_default();
+                                crate::log::warn(
+                                    "wake",
+                                    format!("mic '{mic_label}' stayed near-silent (peak_rms={peak_rms:.6}) for 4s"),
+                                );
+                                set_status_full(
+                                    "listening",
+                                    "Mic appears muted or silent — check Input Microphone in Settings",
+                                    &mic_label,
+                                    true,
+                                    peak_rms,
+                                    true,
+                                    &*on_status_ref,
+                                );
+                            } else if warned_silent && chunk_rms > 0.001 {
+                                warned_silent = false;
+                                let mic_label = mic_seen
+                                    .lock()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_default();
+                                set_status_full(
+                                    "listening",
+                                    prompt_hint,
+                                    &mic_label,
+                                    true,
+                                    chunk_rms,
+                                    false,
+                                    &*on_status_ref,
+                                );
+                            }
+
+                            if last_diag.elapsed() >= Duration::from_secs(15) {
+                                last_diag = Instant::now();
+                                if let Ok(mut g) = STATUS.lock() {
+                                    if let Some(st) = g.as_mut() {
+                                        st.input_rms = chunk_rms;
+                                    }
                                 }
+                                crate::log::info(
+                                    "wake",
+                                    format!(
+                                        "mic health: raw_rms={chunk_rms:.5} peak_rms={peak_rms:.5} agc_gain={:.2}x",
+                                        spotter.current_gain()
+                                    ),
+                                );
+                            }
+
+                            if LEVEL_STREAM.load(Ordering::Relaxed) {
+                                rms_sq += chunk_sq;
+                                rms_n += samples.len();
                                 if rms_n >= 800 {
                                     let rms = (rms_sq / rms_n as f64).sqrt() as f32;
                                     rms_sq = 0.0;
                                     rms_n = 0;
-                                    on_level((rms * 7.5).min(1.0));
+                                    on_level((rms * 9.0).min(1.0));
                                 }
                             } else {
                                 rms_sq = 0.0;
@@ -291,8 +415,11 @@ pub fn start(
                                         crate::log::info(
                                             "wake",
                                             format!(
-                                                "TRIGGERED kind={:?} phrase='{}' score={:.3}",
-                                                det.kind, det.phrase, det.score
+                                                "TRIGGERED kind={:?} phrase='{}' score={:.3} (gain={:.2}x)",
+                                                det.kind,
+                                                det.phrase,
+                                                det.score,
+                                                spotter.current_gain()
                                             ),
                                         );
                                         on_detected(det);

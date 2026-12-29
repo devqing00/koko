@@ -113,6 +113,7 @@ export interface AppSettings {
   user_name: string;
   onboarding_complete: boolean;
   wake_word_enabled: boolean;
+  wake_allow_solo: boolean;
   start_with_windows: boolean;
   mic_device: string;
   wake_sensitivity: 'sensitive' | 'balanced' | 'strict';
@@ -148,10 +149,163 @@ export const DEFAULT_SETTINGS: AppSettings = {
   user_name: '',
   onboarding_complete: false,
   wake_word_enabled: true,
-  start_with_windows: false,
+  wake_allow_solo: true,
+  start_with_windows: true,
   mic_device: '',
   wake_sensitivity: 'balanced',
 };
+
+function asDisplayString(val: unknown): string {
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => asDisplayString(item))
+      .filter(Boolean)
+      .map((line) => (line.startsWith('• ') ? line : `• ${line}`))
+      .join('\n');
+  }
+  return '';
+}
+
+/**
+ * Coerces loose or partially-formatted card payloads from Gemini Live / MCP into a guaranteed
+ * renderable VisualCard so CardWindow can NEVER display a blank card.
+ */
+export function normalizeVisualCard(raw: unknown, fallbackTitle = 'Visual Note'): VisualCard {
+  if (typeof raw === 'string') {
+    return { kind: 'takeaway', title: fallbackTitle, body: raw.trim() || fallbackTitle };
+  }
+  if (!raw || typeof raw !== 'object') {
+    return { kind: 'takeaway', title: fallbackTitle, body: fallbackTitle };
+  }
+  const obj = raw as Record<string, unknown>;
+  const title = asDisplayString(obj.title ?? obj.heading ?? obj.name) || fallbackTitle;
+  const rawKind = asDisplayString(obj.kind ?? obj.type).toLowerCase();
+
+  const resolvedKind = (() => {
+    if (['takeaway', 'summary', 'note', 'card', 'key_takeaway'].includes(rawKind)) return 'takeaway';
+    if (['diagram', 'flow', 'timeline', 'bars', 'chart'].includes(rawKind)) return 'diagram';
+    if (['table', 'comparison'].includes(rawKind)) return 'table';
+    if (['formula', 'math', 'calc'].includes(rawKind)) return 'formula';
+    if (['code_diff', 'diff', 'code'].includes(rawKind)) return 'code_diff';
+    if (obj.before != null || obj.after != null) return 'code_diff';
+    if (Array.isArray(obj.columns) || Array.isArray(obj.rows)) return 'table';
+    if (typeof obj.expression === 'string' && Array.isArray(obj.vars)) return 'formula';
+    if (Array.isArray(obj.nodes)) return 'diagram';
+    return 'takeaway';
+  })();
+
+  const toTakeaway = (): TakeawayCard => {
+    const body =
+      asDisplayString(
+        obj.body ?? obj.content ?? obj.text ?? obj.summary ?? obj.description ?? obj.points ?? obj.bullets
+      ) || title;
+    const accent = asDisplayString(obj.accent ?? obj.badge ?? obj.callout) || null;
+    return { kind: 'takeaway', title, body, accent };
+  };
+
+  if (resolvedKind === 'diagram' && Array.isArray(obj.nodes)) {
+    const rawVariant = asDisplayString(obj.variant || rawKind).toLowerCase();
+    const variant: DiagramCard['variant'] =
+      rawVariant === 'timeline'
+        ? 'timeline'
+        : rawVariant === 'bars' || rawVariant === 'chart'
+          ? 'bars'
+          : rawVariant === 'annotated'
+            ? 'annotated'
+            : 'flow';
+    const nodes: DiagramNode[] = obj.nodes
+      .map((n, idx): DiagramNode | null => {
+        if (!n || typeof n !== 'object') return null;
+        const no = n as Record<string, unknown>;
+        const label = asDisplayString(no.label ?? no.title ?? no.name);
+        if (!label) return null;
+        return {
+          id: asDisplayString(no.id) || String(idx + 1),
+          label,
+          value: typeof no.value === 'number' ? no.value : null,
+          detail: asDisplayString(no.detail ?? no.description ?? no.text),
+          highlight: Boolean(no.highlight),
+        };
+      })
+      .filter((n): n is DiagramNode => n !== null);
+    if (nodes.length > 0) return { kind: 'diagram', variant, title, nodes };
+    return toTakeaway();
+  }
+
+  if (resolvedKind === 'table' && Array.isArray(obj.columns) && Array.isArray(obj.rows)) {
+    const columns = obj.columns.map(asDisplayString).filter(Boolean);
+    const rows = obj.rows
+      .filter(Array.isArray)
+      .map((r) => (r as unknown[]).map((c) => (typeof c === 'number' ? c : asDisplayString(c))))
+      .filter((r) => r.length > 0);
+    if (columns.length > 0 && rows.length > 0) {
+      return {
+        kind: 'table',
+        title,
+        columns,
+        rows,
+        highlight_row: typeof obj.highlight_row === 'number' ? obj.highlight_row : null,
+      };
+    }
+    return toTakeaway();
+  }
+
+  if (resolvedKind === 'formula' && typeof obj.expression === 'string' && Array.isArray(obj.vars)) {
+    const expression = obj.expression.trim();
+    const vars: FormulaVar[] = obj.vars
+      .map((v): FormulaVar | null => {
+        if (!v || typeof v !== 'object') return null;
+        const vo = v as Record<string, unknown>;
+        const name = asDisplayString(vo.name);
+        if (!name) return null;
+        const min = Number(vo.min ?? 0);
+        const max = Math.max(min + 0.0001, Number(vo.max ?? 100));
+        const step = Number(vo.step ?? 1) > 0 ? Number(vo.step) : 1;
+        const defRaw = Number(vo.default ?? (min + max) / 2);
+        return {
+          name,
+          label: asDisplayString(vo.label) || name,
+          min,
+          max,
+          step,
+          default: Math.min(max, Math.max(min, Number.isFinite(defRaw) ? defRaw : min)),
+          unit: asDisplayString(vo.unit) || undefined,
+        };
+      })
+      .filter((v): v is FormulaVar => v !== null);
+    if (expression && vars.length > 0) {
+      return {
+        kind: 'formula',
+        title,
+        expression,
+        display: asDisplayString(obj.display) || expression,
+        unit: asDisplayString(obj.unit) || undefined,
+        vars,
+        note: asDisplayString(obj.note) || undefined,
+      };
+    }
+    return toTakeaway();
+  }
+
+  if (resolvedKind === 'code_diff') {
+    const before = asDisplayString(obj.before);
+    const after = asDisplayString(obj.after ?? obj.code);
+    if (before || after) {
+      return {
+        kind: 'code_diff',
+        title,
+        lang: asDisplayString(obj.lang) || 'text',
+        before,
+        after,
+        note: asDisplayString(obj.note) || undefined,
+      };
+    }
+  }
+
+  return toTakeaway();
+}
 
 export interface TokenLedger {
   today_date: string;

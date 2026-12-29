@@ -175,19 +175,31 @@ impl UnigramTokenizer {
 }
 
 /// Expand `"koko"` wake/stop phrases into common acoustic BPE variants
-/// (`"coco"`, `"cocoa"`, `"ko ko"`) while reporting the canonical display phrase.
+/// (`"coco"`, `"cocoa"`, `"ko ko"`, `"co co"`, `"hay "` for `"hey "`)
+/// while reporting the canonical display phrase.
 pub fn expand_phrase_variants(phrase: &str) -> Vec<String> {
     let trimmed = phrase.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
     let mut out = vec![trimmed.to_owned()];
+    let push_unique = |list: &mut Vec<String>, cand: String| {
+        if !list.iter().any(|e| e.eq_ignore_ascii_case(&cand)) {
+            list.push(cand);
+        }
+    };
+
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("koko") {
-        for alt in ["coco", "cocoa", "ko ko"] {
-            let v = replace_case_insensitive(trimmed, "koko", alt);
-            if !out.iter().any(|e| e.eq_ignore_ascii_case(&v)) {
-                out.push(v);
+        for alt in ["coco", "cocoa", "ko ko", "co co"] {
+            push_unique(&mut out, replace_case_insensitive(trimmed, "koko", alt));
+        }
+    }
+    if lower.starts_with("hey ") {
+        let base_snapshot = out.clone();
+        for item in base_snapshot {
+            if item.to_ascii_lowercase().starts_with("hey ") {
+                push_unique(&mut out, format!("hay {}", &item[4..]));
             }
         }
     }
@@ -219,5 +231,8 @@ mod tests {
         assert!(vars.contains(&"hey coco".to_string()));
         assert!(vars.contains(&"hey cocoa".to_string()));
         assert!(vars.contains(&"hey ko ko".to_string()));
+        assert!(vars.contains(&"hey co co".to_string()));
+        assert!(vars.contains(&"hay koko".to_string()));
+        assert!(vars.contains(&"hay coco".to_string()));
     }
 }

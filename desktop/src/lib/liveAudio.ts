@@ -1,13 +1,21 @@
-// Zero-lag WebAudio & Binary WebSocket engine for koko v2.2:
+// Zero-lag WebAudio & Binary WebSocket engine for koko v2.3:
 //  - BinaryLiveClient: raw 16kHz PCM16 ArrayBuffer -> ws://127.0.0.1:47821/live-ws (no Tauri IPC, no base64!)
+//  - Adaptive SNR/ZCR VAD + echo-aware instant local barge-in (0ms speaker cut-off)
 //  - LiveAudioPlayer: gapless 24kHz PCM16 playback (ArrayBuffer or base64 preview)
 //  - FreeVoiceEngine: optional continuous duplex fallback for Antigravity CLI mode
 // Note: "Hey koko" / "Stop koko" wake-word detection runs natively in pure Rust (WASAPI + Zipformer KWS).
 
+export interface TranscriptOpts {
+  interim?: boolean;
+  full?: string;
+  turnId?: number;
+}
+
 export interface LiveClientCallbacks {
   onState?: (state: string, detail?: string) => void;
-  onTranscript?: (role: 'user' | 'model', text: string, interim?: boolean) => void;
-  onInterrupted?: () => void;
+  onTranscript?: (role: 'user' | 'model', text: string, opts?: TranscriptOpts) => void;
+  onInterrupted?: (turnId?: number) => void;
+  onTurnComplete?: (turnId?: number) => void;
   onError?: (message: string) => void;
   onMicLevel?: (level: number) => void;
   onSpeakerLevel?: (level: number) => void;
@@ -44,6 +52,18 @@ export class LiveAudioPlayer {
   private ctx: AudioContext | null = null;
   private nextTime = 0;
   private sources: AudioBufferSourceNode[] = [];
+  private _lastLevel = 0;
+  private _lastEnqueueAt = 0;
+
+  get isPlaying(): boolean {
+    return this.sources.length > 0;
+  }
+
+  get lastLevel(): number {
+    if (this.sources.length === 0) return 0;
+    const age = performance.now() - this._lastEnqueueAt;
+    return age > 400 ? this._lastLevel * Math.max(0, 1 - (age - 400) / 500) : this._lastLevel;
+  }
 
   private ensureContext(): AudioContext {
     if (!this.ctx || this.ctx.state === 'closed') {
@@ -69,8 +89,11 @@ export class LiveAudioPlayer {
         f32[i] = s;
         sq += s * s;
       }
+      const lvl = Math.min(1, Math.sqrt(sq / Math.max(1, i16.length)) * 4.2);
+      this._lastLevel = lvl;
+      this._lastEnqueueAt = performance.now();
       if (onLevel) {
-        onLevel(Math.min(1, Math.sqrt(sq / Math.max(1, i16.length)) * 4.2));
+        onLevel(lvl);
       }
 
       const audioBuf = ctx.createBuffer(1, f32.length, 24000);
@@ -85,7 +108,10 @@ export class LiveAudioPlayer {
       this.sources.push(node);
       node.onended = () => {
         this.sources = this.sources.filter((s) => s !== node);
-        if (this.sources.length === 0 && onLevel) onLevel(0);
+        if (this.sources.length === 0) {
+          this._lastLevel = 0;
+          onLevel?.(0);
+        }
       };
     } catch {
       // ignore malformed PCM chunk
@@ -114,6 +140,7 @@ export class LiveAudioPlayer {
       }
     }
     this.sources = [];
+    this._lastLevel = 0;
     if (this.ctx) this.nextTime = this.ctx.currentTime;
   }
 
@@ -144,6 +171,10 @@ export class BinaryLiveClient {
   private lastSpeechAt = 0;
   private inSpeech = false;
   private preRoll: ArrayBuffer[] = [];
+  private bargeInFrames = 0;
+  private suppressStaleAudioUntil = 0;
+  private suppressedTurnId: number | null = null;
+  private activeModelTurnId: number | null = null;
   private active = false;
   private callbacks: LiveClientCallbacks = {};
 
@@ -163,6 +194,7 @@ export class BinaryLiveClient {
         this.ws.send(JSON.stringify({ type: 'audio_stream_end' }));
       }
       this.inSpeech = false;
+      this.bargeInFrames = 0;
       this.preRoll = [];
       this.callbacks.onMicLevel?.(0);
     }
@@ -174,6 +206,10 @@ export class BinaryLiveClient {
     this.callbacks = callbacks;
     this.muted = false;
     this.inSpeech = false;
+    this.bargeInFrames = 0;
+    this.suppressStaleAudioUntil = 0;
+    this.suppressedTurnId = null;
+    this.activeModelTurnId = null;
     this.preRoll = [];
     this.lastSpeechAt = 0;
     callbacks.onState?.('connecting');
@@ -185,6 +221,10 @@ export class BinaryLiveClient {
     ws.onmessage = (ev) => {
       if (!this.active) return;
       if (ev.data instanceof ArrayBuffer) {
+        // Drop stray in-flight audio packets belonging to an interrupted turn
+        if (performance.now() < this.suppressStaleAudioUntil) {
+          return;
+        }
         this.player.enqueuePcm24kBuffer(ev.data, this.callbacks.onSpeakerLevel);
         return;
       }
@@ -198,25 +238,53 @@ export class BinaryLiveClient {
             model?: string;
             role?: 'user' | 'model' | 'koko';
             text?: string;
+            full?: string;
             interim?: boolean;
+            turn_id?: number;
             message?: string;
           };
           const phase = msg.phase || msg.state;
           if (msg.type === 'state' && phase) {
+            if (phase === 'speaking' && typeof msg.turn_id === 'number') {
+              if (this.suppressedTurnId !== null && msg.turn_id !== this.suppressedTurnId) {
+                this.suppressStaleAudioUntil = 0;
+                this.suppressedTurnId = null;
+              }
+              this.activeModelTurnId = msg.turn_id;
+            }
             this.callbacks.onState?.(phase, msg.detail || msg.model);
             if (phase === 'idle' || phase === 'closed' || phase === 'sleeping') {
               this.stop();
             }
-          } else if (msg.type === 'transcript' && msg.text) {
+          } else if (msg.type === 'transcript' && (msg.text || msg.full)) {
+            const turnId = typeof msg.turn_id === 'number' ? msg.turn_id : undefined;
+            if (msg.role !== 'user' && turnId !== undefined) {
+              if (this.suppressedTurnId !== null && turnId !== this.suppressedTurnId) {
+                this.suppressStaleAudioUntil = 0;
+                this.suppressedTurnId = null;
+              }
+              this.activeModelTurnId = turnId;
+            }
             this.callbacks.onTranscript?.(
               msg.role === 'user' ? 'user' : 'model',
-              msg.text,
-              Boolean(msg.interim)
+              msg.text || msg.full || '',
+              {
+                interim: Boolean(msg.interim),
+                full: msg.full || msg.text || '',
+                turnId,
+              }
             );
           } else if (msg.type === 'interrupted') {
             this.player.interrupt();
+            this.suppressStaleAudioUntil = 0;
+            this.suppressedTurnId = null;
+            this.bargeInFrames = 0;
             this.callbacks.onSpeakerLevel?.(0);
-            this.callbacks.onInterrupted?.();
+            this.callbacks.onInterrupted?.(msg.turn_id);
+          } else if (msg.type === 'turn_complete') {
+            this.suppressStaleAudioUntil = 0;
+            this.suppressedTurnId = null;
+            this.callbacks.onTurnComplete?.(msg.turn_id);
           } else if (msg.type === 'error') {
             this.callbacks.onError?.(msg.message || 'Live voice error');
           }
@@ -295,15 +363,68 @@ export class BinaryLiveClient {
 
     worklet.port.onmessage = (ev) => {
       if (!this.active) return;
-      const data = ev.data as { pcm?: ArrayBuffer; rms?: number; level?: number };
+      const data = ev.data as {
+        pcm?: ArrayBuffer;
+        rms?: number;
+        noiseFloor?: number;
+        snr?: number;
+        zcr?: number;
+        level?: number;
+      };
       const lvl = data.level ?? 0;
       this.callbacks.onMicLevel?.(lvl);
       if (this.muted || !data.pcm) return;
 
-      // Local RMS VAD with 3-chunk pre-roll ring buffer and 700ms hangover + explicit audioStreamEnd.
-      const now = performance.now();
-      const speakingNow = (data.rms ?? 0) > 0.014;
+      const rms = data.rms ?? 0;
+      const noiseFloor = data.noiseFloor ?? 0.008;
+      const zcr = data.zcr ?? 0.1;
+      const zcrOk = zcr >= 0.012 && zcr <= 0.42;
       const socketOpen = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+      const now = performance.now();
+
+      // Echo-aware instant local barge-in when Koko is speaking!
+      if (this.player.isPlaying) {
+        const bargeThresh = Math.max(0.030, noiseFloor * 3.6, 0.022 + this.player.lastLevel * 0.14);
+        if (zcrOk && rms > bargeThresh) {
+          this.bargeInFrames += 1;
+          if (this.bargeInFrames >= 2) {
+            this.bargeInFrames = 0;
+            this.player.interrupt();
+            this.suppressStaleAudioUntil = now + 900;
+            this.suppressedTurnId = this.activeModelTurnId;
+            this.callbacks.onSpeakerLevel?.(0);
+            this.callbacks.onInterrupted?.(this.activeModelTurnId ?? undefined);
+            this.inSpeech = true;
+            this.lastSpeechAt = now;
+            if (socketOpen && this.preRoll.length > 0) {
+              for (const buf of this.preRoll) {
+                this.ws!.send(buf);
+              }
+              this.preRoll = [];
+            }
+            if (socketOpen) {
+              this.ws!.send(data.pcm);
+            }
+            return;
+          }
+        } else {
+          this.bargeInFrames = 0;
+        }
+        // Keep short pre-roll so first syllable of barge-in is never lost
+        this.preRoll.push(data.pcm);
+        if (this.preRoll.length > 4) {
+          this.preRoll.shift();
+        }
+        return;
+      }
+
+      this.bargeInFrames = 0;
+      // Adaptive SNR VAD with hysteresis (rejects steady fan/AC/keyboard noise)
+      const openThresh = Math.max(0.012, noiseFloor * 2.35);
+      const holdThresh = Math.max(0.009, noiseFloor * 1.65);
+      const speakingNow = this.inSpeech
+        ? rms > holdThresh && zcr <= 0.48
+        : zcrOk && rms > openThresh;
 
       if (speakingNow) {
         this.lastSpeechAt = now;
@@ -320,7 +441,7 @@ export class BinaryLiveClient {
           this.ws!.send(data.pcm);
         }
       } else if (this.inSpeech) {
-        if (now - this.lastSpeechAt <= 700) {
+        if (now - this.lastSpeechAt <= 520) {
           if (socketOpen) {
             this.ws!.send(data.pcm);
           }
@@ -333,7 +454,7 @@ export class BinaryLiveClient {
         }
       } else {
         this.preRoll.push(data.pcm);
-        if (this.preRoll.length > 3) {
+        if (this.preRoll.length > 4) {
           this.preRoll.shift();
         }
       }
@@ -349,6 +470,16 @@ export class BinaryLiveClient {
 
   sendText(text: string) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN && text.trim()) {
+      if (this.player.isPlaying) {
+        this.player.interrupt();
+        this.suppressStaleAudioUntil = performance.now() + 650;
+        this.suppressedTurnId = this.activeModelTurnId;
+        this.callbacks.onSpeakerLevel?.(0);
+        this.callbacks.onInterrupted?.(this.activeModelTurnId ?? undefined);
+      }
+      this.inSpeech = false;
+      this.preRoll = [];
+      this.bargeInFrames = 0;
       this.ws.send(JSON.stringify({ type: 'text', text: text.trim() }));
     }
   }

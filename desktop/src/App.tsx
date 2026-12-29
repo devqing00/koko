@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { SettingsWindow } from './windows/SettingsWindow';
-import { HudWindow } from './windows/HudWindow';
+import { HudWindow, type HudMessage, type HudMode } from './windows/HudWindow';
 import { CardWindow } from './windows/CardWindow';
 import { LassoWindow } from './windows/LassoWindow';
 import { VisualStage } from './components/VisualStage';
@@ -19,9 +19,9 @@ const PREVIEW_ANNOTATIONS: Record<string, ScreenAnnotation[]> = {
     { kind: 'pin', x: 472, y: 505, label: '30d opt-out' },
   ],
   code: [
-    { kind: 'box', x: 50, y: 348, w: 330, h: 58 },
-    { kind: 'pin', x: 472, y: 377, label: 'Serial await loop' },
-    { kind: 'pin', x: 472, y: 450, label: '2,410 ms spike' },
+    { kind: 'box', x: 48, y: 318, w: 332, h: 72 },
+    { kind: 'pin', x: 472, y: 356, label: 'Serial await loop' },
+    { kind: 'pin', x: 472, y: 428, label: '2,410 ms spike' },
   ],
   budget: [
     { kind: 'arrow', x: 530, y: 290, x2: 446, y2: 322, label: '8% APR' },
@@ -29,6 +29,67 @@ const PREVIEW_ANNOTATIONS: Record<string, ScreenAnnotation[]> = {
   mcp: [
     { kind: 'pin', x: 472, y: 274, label: '0-img inspect' },
     { kind: 'arrow', x: 530, y: 440, x2: 446, y2: 400, label: 'Live vector draw' },
+  ],
+};
+
+const PREVIEW_MESSAGES: Record<string, HudMessage[]> = {
+  contract: [
+    { id: 'c1', role: 'user', text: 'What is hidden in clause 4.2 of this renewal?', ts: Date.now() - 20000 },
+    {
+      id: 'c2',
+      role: 'koko',
+      text: [
+        'Clause 4.2 has an **automatic 12-month renewal** with a sharp price jump from your starter plan:',
+        '- Starter rate: `$12 / mo` → Auto-renew rate: `$29 / mo` (**+142%** billed annually)',
+        '- Cancellation window: Written notice required at least **30 days prior** to anniversary',
+        '- Total 12-month commitment if missed: **$348 / yr** instead of $144',
+        '',
+        'Want me to draft a 2-line non-renewal email you can send right now?',
+      ].join('\n'),
+      ts: Date.now() - 15000,
+    },
+  ],
+  code: [
+    { id: 'k1', role: 'user', text: 'Why is syncAll taking 2.4 seconds?', ts: Date.now() - 20000 },
+    {
+      id: 'k2',
+      role: 'koko',
+      text: [
+        'Your loop runs **`await uploadOne(file)` sequentially**, so 20 uploads wait back-to-back (~120 ms each = 2,410 ms).',
+        '1. Replace the `for..of` await loop with `Promise.all(items.map(uploadOne))`.',
+        '2. If the server rate-limits, cap concurrency at 4–6 uploads with a small queue.',
+        '3. Expected wall time drops from **2,410 ms → ~180 ms**.',
+      ].join('\n'),
+      ts: Date.now() - 14000,
+    },
+  ],
+  budget: [
+    { id: 'b1', role: 'user', text: 'Verify the 5-year deposit projection.', ts: Date.now() - 20000 },
+    {
+      id: 'b2',
+      role: 'koko',
+      text: [
+        'At **$150/mo** (`$1,800/yr`) compounded annually at **8% APR** over 5 years:',
+        '- Total contributed: **$9,000**',
+        '- Projected balance: **$10,560** (+$1,560 compound interest)',
+        '- Use the interactive sliders on the card to test bumping to $200/mo.',
+      ].join('\n'),
+      ts: Date.now() - 15000,
+    },
+  ],
+  mcp: [
+    { id: 'm1', role: 'user', text: 'Check whether koko-mcp is connected.', ts: Date.now() - 20000 },
+    {
+      id: 'm2',
+      role: 'koko',
+      text: [
+        'The local **MCP bridge** is online at `127.0.0.1:47821` with zero extra token overhead for metadata checks:',
+        '- `koko_screen_context` reads active window title in **~42 tokens** (0 images)',
+        '- `koko_annotate` draws vermilion arrows & pins live over any open app',
+        '- `koko_show_visual` pushes normalized descriptor cards into the corner',
+      ].join('\n'),
+      ts: Date.now() - 15000,
+    },
   ],
 };
 
@@ -43,6 +104,7 @@ function getWindowRoute(): WindowRoute {
 
 function BrowserPreviewShowcase() {
   const [view, setView] = useState<PreviewView>('hud');
+  const [hudMode, setHudMode] = useState<HudMode>('compact');
   const [scenario, setScenario] = useState<DemoScenario>(DEMO_SCENARIOS[0]);
   const [settings, setSettings] = useState<AppSettings>({
     ...DEFAULT_SETTINGS,
@@ -52,6 +114,7 @@ function BrowserPreviewShowcase() {
   const [mood, setMood] = useState<EyeMood>('happy');
   const [topic, setTopic] = useState(DEMO_SCENARIOS[0].deck.topic);
   const [caption, setCaption] = useState(DEMO_SCENARIOS[0].deck.say);
+  const [messages, setMessages] = useState<HudMessage[]>(PREVIEW_MESSAGES.contract);
   const [selection, setSelection] = useState<string | null>(null);
   const [batchId, setBatchId] = useState(1);
   const gazeRef = useRef<{ x: number; y: number } | null>(null);
@@ -68,16 +131,20 @@ function BrowserPreviewShowcase() {
     setScenario(sc);
     setTopic(sc.deck.topic);
     setCaption(sc.deck.say);
+    setMessages(PREVIEW_MESSAGES[sc.id] ?? PREVIEW_MESSAGES.contract);
     setMood(sc.id === 'mcp' ? 'mcp' : 'happy');
     setSelection(null);
     setBatchId((b) => b + 1);
   };
 
+  const dockW = hudMode === 'collapsed' ? 196 : hudMode === 'expanded' ? 544 : 520;
+  const dockH = hudMode === 'collapsed' ? 84 : hudMode === 'expanded' ? 468 : 168;
+
   return (
     <div className="v4-preview-stage">
-      {/* Compact top mode switcher for previewing all Koko v2.2 native surfaces */}
-      <nav className="preview-switcher v4-switcher" aria-label="Koko v2.2 Preview">
-        <span className="ps-brand">koko v2.2 · native</span>
+      {/* Compact top mode switcher for previewing all Koko v2.3 native surfaces */}
+      <nav className="preview-switcher v4-switcher" aria-label="Koko v2.3 Preview">
+        <span className="ps-brand">koko v2.3 · native</span>
         <div className="ps-tabs">
           <button
             type="button"
@@ -103,6 +170,17 @@ function BrowserPreviewShowcase() {
           {view === 'hud' && (
             <>
               <span className="ps-sep" />
+              {(['collapsed', 'compact', 'expanded'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={hudMode === m ? 'is-active' : ''}
+                  onClick={() => setHudMode(m)}
+                >
+                  {m === 'collapsed' ? 'Orb' : m === 'compact' ? 'Compact' : 'Expanded'}
+                </button>
+              ))}
+              <span className="ps-sep" />
               {DEMO_SCENARIOS.map((sc) => (
                 <button
                   key={sc.id}
@@ -117,6 +195,7 @@ function BrowserPreviewShowcase() {
                 type="button"
                 className="ps-util"
                 onClick={() => {
+                  setHudMode('compact');
                   setSelection('Cancel by Day 30 to avoid automatic 12-month renewal at $29/mo.');
                   setMood('scanning');
                   setTopic('Selected text');
@@ -220,13 +299,14 @@ function BrowserPreviewShowcase() {
           <ScreenAnnotations items={PREVIEW_ANNOTATIONS[scenario.id] ?? []} batchId={batchId} />
 
           <VisualStage
-            deck={{ ...scenario.deck, anchorRect: { x: 42, y: 74, w: 520, h: 340 } }}
+            deck={{ ...scenario.deck, anchorRect: { x: 42, y: 74, w: 520, h: 375 } }}
             layout="right-stack"
-            dockRect={{ x: Math.max(0, (window.innerWidth - 480) * 0.5), y: window.innerHeight - 140, w: 480, h: 124 }}
+            dockRect={{ x: Math.max(0, (window.innerWidth - dockW) * 0.5), y: window.innerHeight - dockH - 14, w: dockW, h: dockH }}
             onAction={(p) => {
               setTopic('Follow-up');
               setCaption(p);
               setMood('thinking');
+              setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: 'user', text: p, ts: Date.now() }]);
             }}
             onFocusPoint={() => {}}
           />
@@ -237,13 +317,17 @@ function BrowserPreviewShowcase() {
               previewTopic={topic}
               previewCaption={caption}
               previewSelection={selection}
+              previewMode={hudMode}
+              previewMessages={messages}
+              previewDeckCount={scenario.deck.cards.length}
               previewGazeRef={gazeRef}
+              onPreviewModeChange={setHudMode}
               onPreviewAction={(action, value) => {
                 if (action === 'settings') setView('settings');
                 else if (action === 'live') {
                   setMood((m) => (m === 'listening' ? 'idle' : 'listening'));
                   setTopic((t) => (t === 'Listening' ? scenario.deck.topic : 'Listening'));
-                  setCaption('Binary Live 1 WebSocket · off-main-thread AudioWorklet.');
+                  setCaption('Binary Live 1 · 115 Hz HPF + adaptive SNR barge-in.');
                 } else if (action === 'lasso') {
                   setMood('scanning');
                   setTopic('Circle screen');
@@ -253,7 +337,14 @@ function BrowserPreviewShowcase() {
                 } else if (action === 'ask' && value) {
                   setMood('happy');
                   setTopic('Answered');
-                  setCaption(value.slice(0, 96));
+                  const reply = `Here's the full breakdown for "${value}":\n- Koko automatically morphs taller whenever an answer exceeds 3 lines.\n- Scroll freely without losing a single word, or cut in anytime by voice or text.`;
+                  setCaption(reply);
+                  setMessages((prev) => [
+                    ...prev,
+                    { id: `u-${Date.now()}`, role: 'user', text: value, ts: Date.now() },
+                    { id: `k-${Date.now() + 1}`, role: 'koko', text: reply, ts: Date.now() + 1 },
+                  ]);
+                  setHudMode('expanded');
                   setSelection(null);
                 }
               }}
@@ -270,7 +361,12 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.dataset.tauri = isTauri() ? 'true' : 'false';
-    const onHash = () => setRoute(getWindowRoute());
+    document.documentElement.dataset.route = getWindowRoute();
+    const onHash = () => {
+      const next = getWindowRoute();
+      document.documentElement.dataset.route = next;
+      setRoute(next);
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);

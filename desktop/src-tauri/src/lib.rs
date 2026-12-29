@@ -52,11 +52,23 @@ pub mod desktop {
     const WIZARD_H: f64 = 560.0;
     const SETTINGS_W: f64 = 540.0;
     const SETTINGS_H: f64 = 680.0;
-    const HUD_W: f64 = 480.0;
-    const HUD_H: f64 = 164.0;
-    const CARD_W: f64 = 356.0;
+    const HUD_COLLAPSED_W: f64 = 196.0;
+    const HUD_COLLAPSED_H: f64 = 84.0;
+    const HUD_W: f64 = 520.0;
+    const HUD_H: f64 = 196.0;
+    const HUD_EXPANDED_W: f64 = 544.0;
+    const HUD_EXPANDED_H: f64 = 468.0;
+    const CARD_W: f64 = 336.0;
     const CARD_DEFAULT_H: f64 = 220.0;
     const CARD_GAP: f64 = 14.0;
+
+    fn hud_dims_for(mode: &str) -> (f64, f64) {
+        match mode {
+            "collapsed" => (HUD_COLLAPSED_W, HUD_COLLAPSED_H),
+            "expanded" => (HUD_EXPANDED_W, HUD_EXPANDED_H),
+            _ => (HUD_W, HUD_H),
+        }
+    }
 
     fn hd_icon() -> Option<Image<'static>> {
         Image::from_bytes(include_bytes!("../icons/icon.png")).ok()
@@ -177,6 +189,62 @@ pub mod desktop {
         });
     }
 
+    #[cfg(windows)]
+    fn apply_win32_settings_chrome(win: &WebviewWindow, wizard: bool) {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::{BOOL, HWND};
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+
+        let _ = win.set_background_color(Some(if wizard {
+            Color(247, 243, 234, 255)
+        } else {
+            Color(14, 14, 17, 255)
+        }));
+
+        if let Ok(raw) = win.hwnd() {
+            let hwnd = HWND(raw.0 as *mut c_void);
+            let dark = BOOL(1); // Always dark non-client frame so Windows never paints a white border
+            let corner_pref: u32 = 2; // DWMWCP_ROUND
+            let border_color: u32 = 0xFFFFFFFE; // DWMWA_COLOR_NONE
+            let caption_color: u32 = if wizard { 0x00EAF3F7 } else { 0x00110E0E }; // 0x00BBGGRR
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(20), // DWMWA_USE_IMMERSIVE_DARK_MODE
+                    &dark as *const _ as *const c_void,
+                    std::mem::size_of::<BOOL>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(33), // DWMWA_WINDOW_CORNER_PREFERENCE
+                    &corner_pref as *const _ as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(34), // DWMWA_BORDER_COLOR
+                    &border_color as *const _ as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(35), // DWMWA_CAPTION_COLOR
+                    &caption_color as *const _ as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn apply_win32_settings_chrome(win: &WebviewWindow, wizard: bool) {
+        let _ = win.set_background_color(Some(if wizard {
+            Color(247, 243, 234, 255)
+        } else {
+            Color(14, 14, 17, 255)
+        }));
+    }
+
     fn build_settings_window_sync(
         app: &AppHandle,
         wizard: bool,
@@ -193,6 +261,11 @@ pub mod desktop {
         } else {
             "index.html#settings"
         };
+        let bg = if wizard {
+            Color(247, 243, 234, 255)
+        } else {
+            Color(14, 14, 17, 255)
+        };
         let builder = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
             .title("koko settings")
             .inner_size(sw, sh)
@@ -204,8 +277,9 @@ pub mod desktop {
             .center()
             .visible(visible)
             .focused(visible)
-            .background_color(Color(14, 14, 17, 255));
+            .background_color(bg);
         let win = build_window_logged(builder, "settings")?;
+        apply_win32_settings_chrome(&win, wizard);
         attach_settings_close_handler(&win, app);
         log::info(
             "win",
@@ -219,6 +293,7 @@ pub mod desktop {
             return false;
         };
         let (sw, sh) = settings_dims_for(wizard);
+        apply_win32_settings_chrome(&win, wizard);
         // Show first, then resize + center so WebView2 always receives WM_SIZE repaint on Windows.
         let _ = win.unminimize();
         let _ = win.show();
@@ -258,6 +333,11 @@ pub mod desktop {
         let y = wy + wh - HUD_H - 14.0;
         let _ = win.set_position(LogicalPosition::new(x, y));
         let _ = win.set_size(LogicalSize::new(HUD_W, HUD_H));
+        if let Some(st) = app.try_state::<Arc<AppState>>() {
+            if let Ok(mut hh) = st.hud_height.lock() {
+                *hh = HUD_H;
+            }
+        }
     }
 
     fn build_hud_window_sync(app: &AppHandle, show_now: bool, focus: bool) -> Option<WebviewWindow> {
@@ -294,11 +374,11 @@ pub mod desktop {
     async fn summon_hud_safe(app: AppHandle, cmd: Option<String>, focus: bool) {
         let win = if let Some(existing) = app.get_webview_window("hud") {
             let was_visible = existing.is_visible().unwrap_or(false);
-            position_hud_bottom_center(&app, &existing);
-            let _ = existing.set_background_color(Some(Color(0, 0, 0, 0)));
             if !was_visible {
+                position_hud_bottom_center(&app, &existing);
                 let _ = existing.emit("koko://hud-shown", json!({}));
             }
+            let _ = existing.set_background_color(Some(Color(0, 0, 0, 0)));
             let _ = existing.show();
             if focus {
                 let _ = existing.set_focus();
@@ -316,24 +396,53 @@ pub mod desktop {
         }
     }
 
-    /// Computes clean right-column stacked position for card `slot` using measured heights.
-    fn compute_card_position(app: &AppHandle, state: &AppState, slot: usize) -> (f64, f64) {
+    /// Computes non-overlapping 2-column positions for visible cards so they NEVER stack on top
+    /// of each other or collide with the bottom-center HUD on 1280x720 / 1366x768 / 1080p screens.
+    fn compute_card_positions(app: &AppHandle, state: &AppState) -> [(f64, f64); 3] {
         let (wx, wy, ww, wh, _scale) = active_monitor_work_area(app);
         let heights = state.card_heights.lock().map(|h| *h).unwrap_or([CARD_DEFAULT_H; 3]);
-        let mut y = wy + 22.0;
-        for s in 0..slot {
-            y += heights[s].clamp(120.0, 420.0) + CARD_GAP;
+        let hud_h = state.hud_height.lock().map(|h| *h).unwrap_or(HUD_H);
+        let hud_top = wy + wh - hud_h - 24.0;
+        let hud_left = wx + (ww - HUD_EXPANDED_W.max(HUD_W)) * 0.5;
+        let hud_right = hud_left + HUD_EXPANDED_W.max(HUD_W);
+
+        let top_pad = wy + 20.0;
+        let bottom_limit = wy + wh - 20.0;
+        let col0_x = (wx + ww - CARD_W - 18.0).max(wx + 18.0);
+        let col1_x = wx + 18.0;
+
+        let mut coords = [(col0_x, top_pad); 3];
+        let mut col = 0usize;
+        let mut y = top_pad;
+
+        for slot in 0..3 {
+            let h = heights[slot].clamp(110.0, 440.0);
+            let cur_x = if col == 0 { col0_x } else { col1_x };
+            let hits_hud = cur_x < hud_right && (cur_x + CARD_W) > hud_left && (y + h) > hud_top;
+            let overflows_bottom = (y + h) > bottom_limit;
+
+            if slot > 0
+                && (overflows_bottom || hits_hud)
+                && col == 0
+                && col0_x >= (col1_x + CARD_W + CARD_GAP)
+            {
+                col = 1;
+                y = top_pad;
+            }
+            let final_x = if col == 0 { col0_x } else { col1_x };
+            let max_y = (bottom_limit - h).max(top_pad);
+            coords[slot] = (final_x, y.min(max_y));
+            y += h + CARD_GAP;
         }
-        let max_y = (wy + wh - HUD_H - 150.0).max(wy + 22.0);
-        let x = (wx + ww - CARD_W - 22.0).max(wx + 22.0);
-        (x, y.min(max_y))
+        coords
     }
 
     fn reflow_cards(app: &AppHandle, state: &AppState) {
+        let coords = compute_card_positions(app, state);
         for slot in 0..3 {
             if let Some(win) = app.get_webview_window(&format!("card-{slot}")) {
                 if win.is_visible().unwrap_or(false) {
-                    let (cx, cy) = compute_card_position(app, state, slot);
+                    let (cx, cy) = coords[slot];
                     let _ = win.set_position(LogicalPosition::new(cx, cy));
                 }
             }
@@ -341,23 +450,29 @@ pub mod desktop {
     }
 
     async fn show_deck_windows_safe(app: AppHandle, state: Arc<AppState>, deck: Value) {
+        let deck = system_ctl::normalize_deck(deck);
         let cards = deck["cards"].as_array().cloned().unwrap_or_default();
         let total = cards.len().min(3);
         let deck_id = deck["id"]
             .as_str()
             .map(|s| s.to_string())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let topic = deck["topic"].as_str().unwrap_or("Visual Note").to_string();
         let checked = deck["checked_by_code"].as_bool().unwrap_or(false);
         let source = deck["source"].as_str().unwrap_or("gemini").to_string();
 
+        if let Ok(mut d) = state.active_deck.lock() {
+            *d = Some(deck.clone());
+        }
         if let Ok(mut h) = state.card_heights.lock() {
             *h = [CARD_DEFAULT_H; 3];
         }
+        let coords = compute_card_positions(&app, &state);
 
         for slot in 0..3 {
             let label = format!("card-{slot}");
             if slot < total {
-                let (cx, cy) = compute_card_position(&app, &state, slot);
+                let (cx, cy) = coords[slot];
                 let payload = json!({
                     "deck_id": deck_id,
                     "slot": slot,
@@ -404,6 +519,7 @@ pub mod desktop {
                 };
                 if let Some(w) = win {
                     let _ = w.set_background_color(Some(Color(0, 0, 0, 0)));
+                    let _ = w.set_always_on_top(true);
                     let _ = w.emit("koko://card-data", payload);
                     let _ = w.show();
                 }
@@ -412,6 +528,10 @@ pub mod desktop {
             }
         }
         reflow_cards(&app, &state);
+        let _ = app.emit(
+            "koko://deck-meta",
+            json!({ "count": total, "topic": topic, "visible": total > 0 }),
+        );
     }
 
     fn hide_all_cards(app: &AppHandle, state: &Arc<AppState>) {
@@ -423,6 +543,10 @@ pub mod desktop {
                 let _ = win.hide();
             }
         }
+        let _ = app.emit(
+            "koko://deck-meta",
+            json!({ "count": 0, "topic": "", "visible": false }),
+        );
     }
 
     fn fit_lasso_to_active_monitor(app: &AppHandle, win: &WebviewWindow) {
@@ -525,22 +649,24 @@ pub mod desktop {
         let Some(state) = app.try_state::<Arc<AppState>>() else {
             return;
         };
-        let (enabled, done, mic_device, sensitivity) = state
+        let (enabled, allow_solo, done, mic_device, sensitivity) = state
             .settings
             .lock()
             .map(|s| {
                 (
                     s.wake_word_enabled,
+                    s.wake_allow_solo,
                     s.onboarding_complete,
                     s.mic_device.clone(),
                     s.wake_sensitivity.clone(),
                 )
             })
-            .unwrap_or((false, false, String::new(), "balanced".into()));
+            .unwrap_or((false, true, false, String::new(), "balanced".into()));
         let desired = WAKE_TEST.load(Ordering::SeqCst) || (enabled && done);
         let cfg = WakeConfig {
             mic_device,
             sensitivity,
+            allow_solo,
         };
         let status_app = app.clone();
         let status_cb: Arc<dyn Fn(&wake::WakeStatus) + Send + Sync> =
@@ -687,17 +813,12 @@ pub mod desktop {
         state: State<'_, Arc<AppState>>,
         settings: AppSettings,
     ) -> Result<(), String> {
-        let prev_autostart = state
-            .settings
-            .lock()
-            .map(|s| s.start_with_windows)
-            .unwrap_or(false);
-        let next_autostart = settings.start_with_windows;
         let to_save = settings.clone();
+        let next_autostart = settings.start_with_windows;
         tokio::task::spawn_blocking(move || {
             to_save.save()?;
-            if next_autostart != prev_autostart {
-                let _ = system_ctl::set_autostart(next_autostart);
+            if let Err(e) = system_ctl::set_autostart(next_autostart) {
+                log::warn("autostart", format!("save_settings failed to update Run key: {e}"));
             }
             Ok::<(), String>(())
         })
@@ -723,7 +844,9 @@ pub mod desktop {
         let autostart = settings.start_with_windows;
         tokio::task::spawn_blocking(move || {
             to_save.save()?;
-            let _ = system_ctl::set_autostart(autostart);
+            if let Err(e) = system_ctl::set_autostart(autostart) {
+                log::warn("autostart", format!("complete_onboarding failed to update Run key: {e}"));
+            }
             Ok::<(), String>(())
         })
         .await
@@ -851,9 +974,12 @@ pub mod desktop {
 
     #[tauri::command]
     async fn get_diagnostics(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
-        let has_key = tokio::task::spawn_blocking(|| keyring::get_api_key().is_some())
-            .await
-            .unwrap_or(false);
+        let (has_key, autostart_cmd) = tokio::task::spawn_blocking(|| {
+            (keyring::get_api_key().is_some(), system_ctl::autostart_command())
+        })
+        .await
+        .unwrap_or((false, None));
+        let autostart_enabled = autostart_cmd.is_some();
         let wake_st = wake::status();
         let model_dir = wake::model::find_installed_model()
             .map(|m| m.dir.to_string_lossy().to_string());
@@ -870,6 +996,8 @@ pub mod desktop {
             "version": env!("CARGO_PKG_VERSION"),
             "backend": backend,
             "has_api_key": has_key,
+            "autostart_enabled": autostart_enabled,
+            "autostart_cmd": autostart_cmd,
             "wake": wake_st,
             "model_dir": model_dir,
             "bridge_port": BRIDGE_PORT,
@@ -1147,10 +1275,103 @@ pub mod desktop {
     }
 
     #[tauri::command]
-    fn hide_card_slot(app: AppHandle, slot: usize) {
+    fn hide_card_slot(app: AppHandle, state: State<'_, Arc<AppState>>, slot: usize) {
         if let Some(win) = app.get_webview_window(&format!("card-{slot}")) {
             let _ = win.hide();
         }
+        let mut vis_count = 0usize;
+        for s in 0..3 {
+            if app
+                .get_webview_window(&format!("card-{s}"))
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false)
+            {
+                vis_count += 1;
+            }
+        }
+        let topic = state
+            .active_deck
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|d| d["topic"].as_str().map(|s| s.to_string())))
+            .unwrap_or_default();
+        let total = state
+            .active_deck
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|d| d["cards"].as_array().map(|a| a.len().min(3))))
+            .unwrap_or(0);
+        let _ = app.emit(
+            "koko://deck-meta",
+            json!({ "count": total, "topic": topic, "visible": vis_count > 0 }),
+        );
+    }
+
+    #[tauri::command]
+    fn set_hud_mode(app: AppHandle, state: State<'_, Arc<AppState>>, mode: String) {
+        let Some(win) = app.get_webview_window("hud") else {
+            return;
+        };
+        let (new_w, new_h) = hud_dims_for(mode.trim());
+        let (wx, wy, ww, wh, fallback_scale) = active_monitor_work_area(&app);
+        let scale = win.scale_factor().unwrap_or(fallback_scale).max(0.5);
+
+        let (anchor_cx, anchor_bottom) = match (win.outer_position(), win.outer_size()) {
+            (Ok(pos), Ok(sz)) => (
+                pos.x as f64 / scale + (sz.width as f64 / scale) * 0.5,
+                pos.y as f64 / scale + (sz.height as f64 / scale),
+            ),
+            _ => (wx + ww * 0.5, wy + wh - 14.0),
+        };
+
+        let min_x = wx + 10.0;
+        let max_x = (wx + ww - new_w - 10.0).max(min_x);
+        let min_y = wy + 10.0;
+        let max_y = (wy + wh - new_h - 10.0).max(min_y);
+
+        let x = (anchor_cx - new_w * 0.5).clamp(min_x, max_x);
+        let y = (anchor_bottom - new_h).clamp(min_y, max_y);
+
+        if let Ok(mut hh) = state.hud_height.lock() {
+            *hh = new_h;
+        }
+        let _ = win.set_position(LogicalPosition::new(x, y));
+        let _ = win.set_size(LogicalSize::new(new_w, new_h));
+        reflow_cards(&app, &state);
+    }
+
+    #[tauri::command]
+    fn toggle_cards_visibility(app: AppHandle, state: State<'_, Arc<AppState>>, show: bool) {
+        let (total, topic) = state
+            .active_deck
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|d| {
+                    (
+                        d["cards"].as_array().map(|a| a.len().min(3)).unwrap_or(0),
+                        d["topic"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+            })
+            .unwrap_or((0, String::new()));
+        for slot in 0..3 {
+            if let Some(win) = app.get_webview_window(&format!("card-{slot}")) {
+                if show && slot < total {
+                    let _ = win.show();
+                    let _ = win.set_always_on_top(true);
+                } else {
+                    let _ = win.hide();
+                }
+            }
+        }
+        if show && total > 0 {
+            reflow_cards(&app, &state);
+        }
+        let _ = app.emit(
+            "koko://deck-meta",
+            json!({ "count": total, "topic": topic, "visible": show && total > 0 }),
+        );
     }
 
     #[tauri::command]
@@ -1449,10 +1670,38 @@ pub mod desktop {
                 let args: Vec<String> = std::env::args().collect();
                 let started_minimized = args.iter().any(|a| a == "--minimized");
                 let from_installer = args.iter().any(|a| a == "--from-installer");
+
+                // Reconcile Windows autostart registry entry with AppSettings so upgraders & fresh
+                // installs ALWAYS stay configured to launch quietly at sign-in when enabled.
+                let reg_autostart = system_ctl::is_autostart_enabled();
+                let mut should_autostart = setup_state
+                    .settings
+                    .lock()
+                    .map(|s| s.start_with_windows)
+                    .unwrap_or(true);
+                if from_installer && reg_autostart && !should_autostart {
+                    should_autostart = true;
+                    if let Ok(mut s) = setup_state.settings.lock() {
+                        s.start_with_windows = true;
+                        let snap = s.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = snap.save();
+                        });
+                    }
+                    log::info("autostart", "reconciled start_with_windows=true from installer Run key");
+                }
+                if should_autostart {
+                    tokio::task::spawn_blocking(|| {
+                        if let Err(e) = system_ctl::set_autostart(true) {
+                            log::warn("autostart", format!("startup auto-heal failed: {e}"));
+                        }
+                    });
+                }
+
                 log::info(
                     "app",
                     format!(
-                        "startup flags: onboarding_done={onboarding_done} minimized={started_minimized} from_installer={from_installer}"
+                        "startup flags: onboarding_done={onboarding_done} minimized={started_minimized} from_installer={from_installer} autostart={should_autostart} reg={reg_autostart}"
                     ),
                 );
 
@@ -1505,6 +1754,8 @@ pub mod desktop {
                 open_settings_window,
                 summon_hud,
                 dismiss_hud,
+                set_hud_mode,
+                toggle_cards_visibility,
                 begin_lasso,
                 cancel_lasso,
                 finish_lasso,

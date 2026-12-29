@@ -127,6 +127,112 @@ impl KaldiFbank {
     }
 }
 
+/// Streaming 85 Hz rumble high-pass filter + speech-gated capped AGC for 16 kHz mono audio.
+/// Lifts quiet Windows laptop microphones (-24 to -30 dB) into the GigaSpeech Zipformer's
+/// training amplitude (~0.11 RMS) while keeping silence/steady fan hum un-amplified.
+pub struct WakeAudioFrontend {
+    hp_prev_in: f32,
+    hp_prev_out: f32,
+    hp_alpha: f32,
+    noise_floor: f32,
+    speech_env: f32,
+    gain: f32,
+    hangover_frames: u8,
+    last_rms: f32,
+    frame_buf: Vec<f32>,
+}
+
+impl Default for WakeAudioFrontend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeAudioFrontend {
+    pub fn new() -> Self {
+        // 1-pole high-pass ~85 Hz at 16 kHz: alpha = 1 / (1 + 2*pi*fc/fs)
+        let rc = 1.0 / (2.0 * PI * 85.0);
+        let dt = 1.0 / SAMPLE_RATE as f32;
+        let hp_alpha = rc / (rc + dt);
+        Self {
+            hp_prev_in: 0.0,
+            hp_prev_out: 0.0,
+            hp_alpha,
+            noise_floor: 0.002,
+            speech_env: 0.004,
+            gain: 1.0,
+            hangover_frames: 0,
+            last_rms: 0.0,
+            frame_buf: Vec::with_capacity(320),
+        }
+    }
+
+    pub fn last_rms(&self) -> f32 {
+        self.last_rms
+    }
+
+    pub fn current_gain(&self) -> f32 {
+        self.gain
+    }
+
+    pub fn reset(&mut self) {
+        self.hp_prev_in = 0.0;
+        self.hp_prev_out = 0.0;
+        self.noise_floor = 0.002;
+        self.speech_env = 0.004;
+        self.gain = 1.0;
+        self.hangover_frames = 0;
+        self.last_rms = 0.0;
+        self.frame_buf.clear();
+    }
+
+    /// Processes arbitrary-length 16 kHz mono input into high-passed, AGC-normalized samples.
+    pub fn process(&mut self, samples: &[f32], out: &mut Vec<f32>) {
+        out.clear();
+        out.reserve(samples.len());
+        const FRAME: usize = 320; // 20 ms at 16 kHz
+        for &s in samples {
+            let hp = self.hp_alpha * (self.hp_prev_out + s - self.hp_prev_in);
+            self.hp_prev_in = s;
+            self.hp_prev_out = hp;
+            self.frame_buf.push(hp);
+            if self.frame_buf.len() >= FRAME {
+                let sq: f32 = self.frame_buf.iter().map(|&x| x * x).sum();
+                let rms = (sq / self.frame_buf.len() as f32).sqrt();
+                self.last_rms = rms;
+
+                if rms < self.noise_floor {
+                    self.noise_floor += (rms - self.noise_floor) * 0.25;
+                } else if rms < self.noise_floor * 1.8 {
+                    self.noise_floor += (rms - self.noise_floor) * 0.015;
+                }
+                self.noise_floor = self.noise_floor.clamp(0.0005, 0.05);
+
+                let speech_gate = (self.noise_floor * 2.1).max(0.0018);
+                let is_speech = rms > speech_gate;
+                if is_speech {
+                    self.hangover_frames = 12; // ~240 ms hold across consonant gaps inside "ko-ko"
+                    let env_alpha = if rms > self.speech_env { 0.55 } else { 0.08 };
+                    self.speech_env += (rms - self.speech_env) * env_alpha;
+                    let target_gain = (0.11 / self.speech_env.max(0.003)).clamp(0.5, 16.0);
+                    let g_alpha = if target_gain < self.gain { 0.55 } else { 0.50 };
+                    self.gain += (target_gain - self.gain) * g_alpha;
+                } else if self.hangover_frames > 0 {
+                    self.hangover_frames -= 1;
+                } else {
+                    self.gain += (1.0 - self.gain) * 0.06;
+                }
+
+                let g = self.gain;
+                for &x in &self.frame_buf {
+                    out.push((x * g).clamp(-0.98, 0.98));
+                }
+                self.frame_buf.clear();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +276,36 @@ mod tests {
         assert!(
             high_peak > low_peak + 20,
             "expected 4 kHz bin ({high_peak}) well above 400 Hz bin ({low_peak})"
+        );
+    }
+
+    #[test]
+    fn wake_frontend_boosts_quiet_speech_without_amplifying_silence() {
+        let mut fe = WakeAudioFrontend::new();
+        let mut out = Vec::new();
+
+        // Feed 0.5s of silence -> gain stays near 1.0
+        fe.process(&vec![0.0; 8_000], &mut out);
+        assert!(fe.current_gain() < 1.2, "silence should not boost gain: {}", fe.current_gain());
+
+        // Feed 0.5s of steady very quiet hum (amp 0.001, below 0.0018 gate) -> gain stays restrained
+        let hum: Vec<f32> = (0..8_000)
+            .map(|i| (2.0 * PI * 60.0 * i as f32 / SAMPLE_RATE as f32).sin() * 0.001)
+            .collect();
+        fe.process(&hum, &mut out);
+        assert!(fe.current_gain() < 1.3, "quiet hum should not pump gain: {}", fe.current_gain());
+
+        // Feed 0.6s of quiet 440 Hz speech-level signal (peak 0.015, RMS ~0.0106) -> boosted strongly
+        let quiet_speech: Vec<f32> = (0..9_600)
+            .map(|i| (2.0 * PI * 440.0 * i as f32 / SAMPLE_RATE as f32).sin() * 0.015)
+            .collect();
+        fe.process(&quiet_speech, &mut out);
+        let tail = &out[out.len() - 3_200..];
+        let out_rms = (tail.iter().map(|&x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
+        assert!(
+            out_rms > 0.075 && out_rms < 0.16,
+            "expected quiet speech lifted near 0.11 RMS, got {out_rms:.4} (gain={:.2})",
+            fe.current_gain()
         );
     }
 }

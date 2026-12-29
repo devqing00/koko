@@ -1,6 +1,6 @@
 //! Pure-Rust streaming Zipformer2 + Transducer open-vocabulary keyword spotter (`tract-onnx`).
 use super::bpe::{expand_phrase_variants, UnigramTokenizer};
-use super::fbank::{KaldiFbank, NUM_MEL_BINS};
+use super::fbank::{KaldiFbank, WakeAudioFrontend, NUM_MEL_BINS};
 use super::model::ModelFiles;
 use anyhow::{ensure, Context, Result};
 use std::borrow::Cow;
@@ -15,8 +15,8 @@ use tract_onnx::tract_hir::internal::{
 
 const CHUNK_INPUT_FRAMES: usize = 45;
 const CHUNK_STEP_FRAMES: usize = 32;
-const BEAM_SIZE: usize = 4;
-const DEFAULT_BOOST: f32 = 1.5;
+const BEAM_SIZE: usize = 8;
+const DEFAULT_BOOST: f32 = 1.8;
 const MAX_TRAILING_BLANKS: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,9 +40,9 @@ pub struct Detection {
 
 pub fn threshold_for_sensitivity(sensitivity: &str) -> f32 {
     match sensitivity.trim().to_ascii_lowercase().as_str() {
-        "sensitive" => 0.17,
-        "strict" => 0.30,
-        _ => 0.22, // balanced
+        "sensitive" => 0.12,
+        "strict" => 0.24,
+        _ => 0.16, // balanced
     }
 }
 
@@ -182,15 +182,26 @@ struct ContextState {
 #[derive(Clone, Debug)]
 pub(crate) struct ContextGraph {
     states: Vec<ContextState>,
-    entries: Vec<(String, usize)>,
+    entries: Vec<(String, usize, f32)>,
 }
 
 impl ContextGraph {
+    #[allow(dead_code)]
     pub(crate) fn build(
         phrases: &[String],
         tokenizer: &UnigramTokenizer,
         boost: f32,
         threshold: f32,
+    ) -> Self {
+        let weighted: Vec<(String, f32)> =
+            phrases.iter().map(|p| (p.clone(), threshold)).collect();
+        Self::build_weighted(&weighted, tokenizer, boost)
+    }
+
+    pub(crate) fn build_weighted(
+        phrases: &[(String, f32)],
+        tokenizer: &UnigramTokenizer,
+        boost: f32,
     ) -> Self {
         let mut states = vec![ContextState {
             next: HashMap::new(),
@@ -202,14 +213,14 @@ impl ContextGraph {
         }];
         let mut entries = Vec::new();
 
-        for display_phrase in phrases {
+        for (display_phrase, entry_threshold) in phrases {
             for variant in expand_phrase_variants(display_phrase) {
                 let tokens = tokenizer.encode(&variant);
                 if tokens.is_empty() {
                     continue;
                 }
                 let idx = entries.len();
-                entries.push((display_phrase.clone(), tokens.len()));
+                entries.push((display_phrase.clone(), tokens.len(), *entry_threshold));
 
                 let mut cur = 0usize;
                 for (depth, &tok) in tokens.iter().enumerate() {
@@ -223,7 +234,7 @@ impl ContextGraph {
                             output: None,
                             depth: depth + 1,
                             node_score: (depth + 1) as f32 * boost,
-                            threshold,
+                            threshold: *entry_threshold,
                         });
                         states[cur].next.insert(tok, nid);
                         nid
@@ -231,7 +242,7 @@ impl ContextGraph {
                     cur = next_id;
                 }
                 states[cur].output = Some(idx);
-                states[cur].threshold = threshold;
+                states[cur].threshold = *entry_threshold;
             }
         }
 
@@ -313,6 +324,8 @@ pub struct KeywordSpotter {
     state_specs: Vec<(DatumType, Vec<usize>)>,
     states: Vec<std::sync::Arc<Tensor>>,
     dec_cache: HashMap<(i64, i64), std::sync::Arc<Tensor>>,
+    frontend: WakeAudioFrontend,
+    agc_buf: Vec<f32>,
     fbank: KaldiFbank,
     start_graph: ContextGraph,
     stop_graph: ContextGraph,
@@ -321,15 +334,28 @@ pub struct KeywordSpotter {
 }
 
 impl KeywordSpotter {
+    #[allow(dead_code)]
     pub fn load(
         files: &ModelFiles,
         start_phrases: &[String],
         stop_phrases: &[String],
         threshold: f32,
     ) -> Result<Self> {
+        let start_w: Vec<(String, f32)> =
+            start_phrases.iter().map(|p| (p.clone(), threshold)).collect();
+        let stop_w: Vec<(String, f32)> =
+            stop_phrases.iter().map(|p| (p.clone(), threshold)).collect();
+        Self::load_weighted(files, &start_w, &stop_w)
+    }
+
+    pub fn load_weighted(
+        files: &ModelFiles,
+        start_phrases: &[(String, f32)],
+        stop_phrases: &[(String, f32)],
+    ) -> Result<Self> {
         let tokenizer = UnigramTokenizer::from_file(&files.bpe_model)?;
-        let start_graph = ContextGraph::build(start_phrases, &tokenizer, DEFAULT_BOOST, threshold);
-        let stop_graph = ContextGraph::build(stop_phrases, &tokenizer, DEFAULT_BOOST, threshold);
+        let start_graph = ContextGraph::build_weighted(start_phrases, &tokenizer, DEFAULT_BOOST);
+        let stop_graph = ContextGraph::build_weighted(stop_phrases, &tokenizer, DEFAULT_BOOST);
         ensure!(
             !start_graph.is_empty(),
             "No valid wake start phrases could be tokenized"
@@ -398,12 +424,18 @@ impl KeywordSpotter {
             state_specs,
             states,
             dec_cache: HashMap::new(),
+            frontend: WakeAudioFrontend::new(),
+            agc_buf: Vec::with_capacity(2048),
             fbank: KaldiFbank::new(),
             start_graph,
             stop_graph,
             phase: WakePhase::Standby,
             hyps: vec![Hypothesis::initial()],
         })
+    }
+
+    pub fn current_gain(&self) -> f32 {
+        self.frontend.current_gain()
     }
 
     pub fn set_phase(&mut self, phase: WakePhase) {
@@ -418,6 +450,8 @@ impl KeywordSpotter {
     }
 
     pub fn reset_all(&mut self) -> Result<()> {
+        self.frontend.reset();
+        self.agc_buf.clear();
         self.fbank.reset();
         self.states = zero_states(&self.state_specs)?;
         self.reset_beam();
@@ -426,7 +460,11 @@ impl KeywordSpotter {
 
     /// Feed 16 kHz mono PCM samples in `[-1.0, 1.0]` and return the first detection matching the phase.
     pub fn accept_samples(&mut self, samples: &[f32]) -> Result<Option<Detection>> {
-        self.fbank.push_samples(samples);
+        self.frontend.process(samples, &mut self.agc_buf);
+        if self.agc_buf.is_empty() {
+            return Ok(None);
+        }
+        self.fbank.push_samples(&self.agc_buf);
 
         while self.fbank.frames.len() >= CHUNK_INPUT_FRAMES {
             let mut chunk = Vec::with_capacity(CHUNK_INPUT_FRAMES * NUM_MEL_BINS);
@@ -552,10 +590,10 @@ impl KeywordSpotter {
                             }
                         }
                         if let Some(kw_idx) = matched {
-                            let (ref phrase, tok_len) = graph.entries[kw_idx];
+                            let (ref phrase, tok_len, entry_threshold) = graph.entries[kw_idx];
                             let ac_sum: f32 = next.ac_trail.iter().rev().take(tok_len).sum();
                             let avg_prob = (ac_sum / tok_len as f32).exp();
-                            if avg_prob >= graph.states[next_state].threshold {
+                            if avg_prob >= entry_threshold {
                                 let replace =
                                     best_match.as_ref().is_none_or(|prev| avg_prob > prev.score);
                                 if replace {
@@ -719,29 +757,50 @@ mod tests {
         assert_eq!(d1.kind, WakeKind::Stop);
         eprintln!("Official 1.wav detected: {:?} score={:.3}", d1.phrase, d1.score);
 
-        // 2. Koko wake/stop phrases produce 0 false positives across real human speech & silence.
-        let start: Vec<String> = vec![
-            "hey koko".into(),
-            "hey coco".into(),
-            "hey cocoa".into(),
-            "hi koko".into(),
-            "okay koko".into(),
-            "ok koko".into(),
-        ];
-        let stop: Vec<String> = vec![
-            "stop koko".into(),
-            "stop coco".into(),
-            "bye koko".into(),
-            "sleep koko".into(),
-        ];
-        let mut koko = KeywordSpotter::load(&files, &start, &stop, thresh)?;
-        for (label, wav) in [("silence", vec![0.0f32; 24_000]), ("0.wav", w0), ("1.wav", w1)] {
+        // 2. Koko wake/stop phrases (including solo "koko") produce 0 false positives across real human speech & silence.
+        let solo_thresh = (thresh + 0.08).max(0.24);
+        let mut start_w: Vec<(String, f32)> = super::super::START_PHRASES
+            .iter()
+            .map(|s| ((*s).to_string(), thresh))
+            .collect();
+        start_w.extend(
+            super::super::SOLO_START_PHRASES
+                .iter()
+                .map(|s| ((*s).to_string(), solo_thresh)),
+        );
+        let stop_w: Vec<(String, f32)> = super::super::STOP_PHRASES
+            .iter()
+            .map(|s| ((*s).to_string(), thresh))
+            .collect();
+        let mut koko = KeywordSpotter::load_weighted(&files, &start_w, &stop_w)?;
+        let fan_noise: Vec<f32> = (0u32..48_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                ((2.0 * std::f32::consts::PI * 115.0 * t).sin() * 0.012)
+                    + ((2.0 * std::f32::consts::PI * 230.0 * t).sin() * 0.005)
+                    + (((i.wrapping_mul(1103515245).wrapping_add(12345) >> 16) as i32 - 16384) as f32
+                        / 32768.0)
+                        * 0.008
+            })
+            .collect();
+        for (label, wav) in [
+            ("silence", vec![0.0f32; 24_000]),
+            ("fan_noise", fan_noise),
+            ("0.wav", w0),
+            ("1.wav", w1),
+        ] {
             koko.reset_all()?;
             koko.set_phase(WakePhase::Standby);
-            assert!(feed(&mut koko, &wav)?.is_none(), "false positive on {label} in Standby!");
+            assert!(
+                feed(&mut koko, &wav)?.is_none(),
+                "false positive on {label} in Standby!"
+            );
             koko.reset_all()?;
             koko.set_phase(WakePhase::Active);
-            assert!(feed(&mut koko, &wav)?.is_none(), "false positive on {label} in Active!");
+            assert!(
+                feed(&mut koko, &wav)?.is_none(),
+                "false positive on {label} in Active!"
+            );
         }
         Ok(())
     }
@@ -759,25 +818,42 @@ mod tests {
             return Ok(());
         }
 
-        let start = vec![
-            "hey koko".into(),
-            "hey coco".into(),
-            "hey cocoa".into(),
-            "hi koko".into(),
-            "okay koko".into(),
-            "ok koko".into(),
-        ];
-        let stop = vec![
-            "stop koko".into(),
-            "stop coco".into(),
-            "bye koko".into(),
-            "sleep koko".into(),
-        ];
-        let mut spotter = KeywordSpotter::load(&files, &start, &stop, threshold_for_sensitivity("balanced"))?;
+        let thresh = threshold_for_sensitivity("balanced");
+        let solo_thresh = (thresh + 0.08).max(0.24);
+        let mut start_w: Vec<(String, f32)> = super::super::START_PHRASES
+            .iter()
+            .map(|s| ((*s).to_string(), thresh))
+            .collect();
+        start_w.extend(
+            super::super::SOLO_START_PHRASES
+                .iter()
+                .map(|s| ((*s).to_string(), solo_thresh)),
+        );
+        let stop_w: Vec<(String, f32)> = super::super::STOP_PHRASES
+            .iter()
+            .map(|s| ((*s).to_string(), thresh))
+            .collect();
+        let mut spotter = KeywordSpotter::load_weighted(&files, &start_w, &stop_w)?;
 
-        // 1. Silence & neutral speech produce zero triggers in both phases.
+        // 1. Silence, synthetic room fan noise, & neutral speech produce zero triggers in both phases.
         spotter.set_phase(WakePhase::Standby);
         assert!(feed(&mut spotter, &vec![0.0f32; 24_000])?.is_none(), "silence triggered!");
+        let fan_noise: Vec<f32> = (0u32..48_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                ((2.0 * std::f32::consts::PI * 115.0 * t).sin() * 0.012)
+                    + ((2.0 * std::f32::consts::PI * 230.0 * t).sin() * 0.005)
+                    + (((i.wrapping_mul(1103515245).wrapping_add(12345) >> 16) as i32 - 16384) as f32
+                        / 32768.0)
+                        * 0.008
+            })
+            .collect();
+        spotter.reset_all()?;
+        spotter.set_phase(WakePhase::Standby);
+        assert!(feed(&mut spotter, &fan_noise)?.is_none(), "fan noise triggered in Standby!");
+        spotter.reset_all()?;
+        spotter.set_phase(WakePhase::Active);
+        assert!(feed(&mut spotter, &fan_noise)?.is_none(), "fan noise triggered in Active!");
         let neutral = load_wav_16k(neutral_path)?;
         spotter.reset_all()?;
         spotter.set_phase(WakePhase::Standby);
@@ -786,32 +862,46 @@ mod tests {
         spotter.set_phase(WakePhase::Active);
         assert!(feed(&mut spotter, &neutral)?.is_none(), "neutral triggered in Active!");
 
-        // 2. Wake start detection across available synthesized start phrases.
+        // 2. Wake start detection across normal AND quiet-gain (0.06x / -24dB) clips.
         let mut start_hits = Vec::new();
         for p in [
             Path::new("/tmp/koko_kws_test/hey_koko.wav"),
             Path::new("/tmp/koko_kws_test/okay_koko.wav"),
             Path::new("/tmp/koko_kws_test/hi_koko.wav"),
+            Path::new("/tmp/koko_kws_test/koko.wav"),
         ] {
             if !p.is_file() {
                 continue;
             }
             let wav = load_wav_16k(p)?;
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
             spotter.reset_all()?;
             spotter.set_phase(WakePhase::Standby);
             let res = feed(&mut spotter, &wav)?;
-            eprintln!("Start probe {}: {:?}", p.file_name().unwrap().to_string_lossy(), res);
+            eprintln!("Start probe {name} (1.0x): {:?}", res);
             if let Some(det) = res {
                 assert_eq!(det.kind, WakeKind::Start);
-                start_hits.push(p.file_name().unwrap().to_string_lossy().to_string());
+                start_hits.push(name.clone());
+            }
+
+            let quiet: Vec<f32> = wav.iter().map(|&s| s * 0.06).collect();
+            spotter.reset_all()?;
+            spotter.set_phase(WakePhase::Standby);
+            let qres = feed(&mut spotter, &quiet)?;
+            eprintln!("Start probe {name} (0.06x, gain={:.2}x): {:?}", spotter.current_gain(), qres);
+            if name == "hey_koko.wav" || name == "okay_koko.wav" {
+                if let Some(det) = qres {
+                    assert_eq!(det.kind, WakeKind::Start);
+                    start_hits.push(format!("{name}@0.06x"));
+                }
             }
         }
         assert!(
             !start_hits.is_empty(),
-            "expected at least one koko Start phrase (hey/okay/hi koko) to trigger"
+            "expected at least one koko Start phrase (hey/okay/hi/solo koko) to trigger"
         );
 
-        // 3. "stop koko" does NOT fire in Standby, DOES fire Stop in Active.
+        // 3. "stop koko" does NOT fire in Standby, DOES fire Stop in Active (including quiet 0.06x).
         let stop_wav = load_wav_16k(stop_path)?;
         spotter.reset_all()?;
         spotter.set_phase(WakePhase::Standby);
@@ -820,7 +910,14 @@ mod tests {
         spotter.set_phase(WakePhase::Active);
         let det_stop = feed(&mut spotter, &stop_wav)?.expect("expected stop koko to trigger Stop");
         assert_eq!(det_stop.kind, WakeKind::Stop);
-        eprintln!("Detected Stop: {:?} score={:.3}", det_stop.phrase, det_stop.score);
+        eprintln!("Detected Stop (1.0x): {:?} score={:.3}", det_stop.phrase, det_stop.score);
+
+        let quiet_stop: Vec<f32> = stop_wav.iter().map(|&s| s * 0.06).collect();
+        spotter.reset_all()?;
+        spotter.set_phase(WakePhase::Active);
+        let det_qstop = feed(&mut spotter, &quiet_stop)?.expect("expected quiet stop koko (0.06x) to trigger Stop");
+        assert_eq!(det_qstop.kind, WakeKind::Stop);
+        eprintln!("Detected Stop (0.06x, gain={:.2}x): {:?} score={:.3}", spotter.current_gain(), det_qstop.phrase, det_qstop.score);
 
         Ok(())
     }

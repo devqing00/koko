@@ -935,11 +935,29 @@ kbd {
   }
 }
 
-/* ── v2.2: Native DWM frame polish + mic select + wake engine controls ─────── */
+/* ── v2.2/v2.3: Native DWM frame polish + zero white DPI edge bleed ─────────── */
+html[data-tauri='true'][data-route='settings'],
+html[data-tauri='true'][data-route='settings'] body,
+html[data-tauri='true'][data-route='settings'] #root {
+  background: #0e0e11;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+}
+
+html[data-tauri='true'][data-route='settings'][data-wizard='true'],
+html[data-tauri='true'][data-route='settings'][data-wizard='true'] body,
+html[data-tauri='true'][data-route='settings'][data-wizard='true'] #root {
+  background: #f7f3ea;
+}
+
 html[data-tauri='true'] .ob-shell,
 html[data-tauri='true'] .native-settings-shell:not(.onboard-shell) {
   border-radius: 0;
   border: 0;
+  margin: 0;
+  width: 100vw;
+  height: 100vh;
 }
 
 .ob-mic.is-heard .ob-pulse {

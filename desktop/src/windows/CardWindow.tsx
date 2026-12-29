@@ -5,13 +5,13 @@ import { SmartTableCard } from '../components/primitives/SmartTableCard';
 import { InteractiveFormulaCard } from '../components/primitives/InteractiveFormulaCard';
 import { CodeDiffCardView } from '../components/primitives/CodeDiffCard';
 import { ipcInvoke, ipcListen, isTauri, startNativeDrag } from '../lib/ipc';
-import type { VisualCard } from '../lib/schema';
+import { normalizeVisualCard, type VisualCard } from '../lib/schema';
 
 export interface CardSlotPayload {
   deck_id: string;
   slot: number;
   total: number;
-  card: VisualCard;
+  card: unknown;
   checked_by_code?: boolean;
   source?: string;
 }
@@ -42,7 +42,9 @@ function serializeCardToText(card: VisualCard): string {
     case 'formula':
       return `## ${card.title}\n${card.display}${card.note ? `\n${card.note}` : ''}`;
     case 'code_diff':
-      return `## ${card.title}\n\`\`\`${card.lang}\n${card.after}\n\`\`\`${card.note ? `\n${card.note}` : ''}`;
+      return `## ${card.title}\n\`\`\`${card.lang || 'text'}\n${card.after}\n\`\`\`${card.note ? `\n${card.note}` : ''}`;
+    default:
+      return '';
   }
 }
 
@@ -103,7 +105,7 @@ export function CardWindow() {
 
   if (!data) return null;
 
-  const card = data.card;
+  const card = normalizeVisualCard(data.card, `Card ${slot + 1}`);
   const isDark = card.kind === 'code_diff';
 
   const handleFollowUp = (prompt: string) => {
@@ -129,6 +131,12 @@ export function CardWindow() {
         return <InteractiveFormulaCard card={card} onFocusPoint={() => {}} />;
       case 'code_diff':
         return <CodeDiffCardView card={card} />;
+      default: {
+        const fallback = normalizeVisualCard(card, `Card ${slot + 1}`);
+        return fallback.kind === 'takeaway'
+          ? <KeyTakeawayCard card={fallback} onAction={handleFollowUp} />
+          : null;
+      }
     }
   };
 

@@ -40,6 +40,8 @@ export interface WakeStatus {
   engine?: string;
   mic_name?: string;
   model_ready?: boolean;
+  input_rms?: number;
+  silent_warning?: boolean;
 }
 
 export interface MemoryTurn {
@@ -52,6 +54,8 @@ export interface DiagnosticsSnapshot {
   version: string;
   backend: string;
   has_api_key: boolean;
+  autostart_enabled?: boolean;
+  autostart_cmd?: string | null;
   wake: WakeStatus;
   model_dir: string | null;
   bridge_port: number;
@@ -116,15 +120,19 @@ const PREVIEW_HISTORY: MemoryTurn[] = [
 ];
 
 const PREVIEW_DIAGNOSTICS: DiagnosticsSnapshot = {
-  version: '2.2.0',
+  version: '2.3.0',
   backend: 'gemini',
   has_api_key: true,
+  autostart_enabled: true,
+  autostart_cmd: '"%LOCALAPPDATA%\\Programs\\koko\\koko.exe" --minimized',
   wake: {
     state: 'listening',
-    detail: 'Say "Hey koko" anytime',
+    detail: 'Say "Hey koko" or "koko" anytime',
     engine: 'Zipformer KWS (offline)',
     mic_name: 'USB Studio Microphone (Preview)',
     model_ready: true,
+    input_rms: 0.018,
+    silent_warning: false,
   },
   model_dir: '%LOCALAPPDATA%\\Programs\\koko\\models\\kws',
   bridge_port: 47821,
@@ -133,9 +141,10 @@ const PREVIEW_DIAGNOSTICS: DiagnosticsSnapshot = {
   log_path: '%LOCALAPPDATA%\\koko\\koko.log',
   hotkeys: ['Ctrl+Alt+K', 'Ctrl+Shift+K', 'Ctrl+Shift+E', 'Ctrl+Shift+Q'],
   recent_logs: [
-    '08:14:02.114 [INFO] [app] --- koko v2.2.0 starting (windows) ---',
+    '08:14:02.114 [INFO] [app] --- koko v2.3.0 starting (windows) ---',
+    '08:14:02.142 [INFO] [autostart] enabled HKCU\\Run\\koko = "...\\koko.exe" --minimized',
     '08:14:02.192 [INFO] [win] created settings window (540x680, visible=true, post_install=false)',
-    '08:14:02.241 [INFO] [wake] state=listening mic=\'USB Studio Microphone\' model=true Say "Hey koko" anytime',
+    '08:14:02.241 [INFO] [wake] WASAPI opened \'USB Studio Microphone\' (autoconvert-16k-f32, 16000 Hz, 1 ch, f32)',
     '08:14:02.310 [INFO] [bridge] listening on 127.0.0.1:47821',
   ],
 };
@@ -318,6 +327,11 @@ export function SettingsWindow({
       void refreshDiagnostics();
     }
   }, [activeTab, wizardMode, refreshHistory, refreshDiagnostics]);
+
+  // Sync native root background theme cleanly whenever switching between Wizard and Settings
+  useEffect(() => {
+    document.documentElement.dataset.wizard = wizardMode ? 'true' : 'false';
+  }, [wizardMode]);
 
   // Sync external preview mode switches
   useEffect(() => {
@@ -775,7 +789,7 @@ export function SettingsWindow({
 
         <section className="ob-main">
           <header className="ob-bar" onPointerDown={dragStart}>
-            <span className="ob-bar-title">Setup · v2.2</span>
+            <span className="ob-bar-title">Setup · v2.3</span>
             <WinControls onClose={closeWindow} onMin={minimizeWindow} />
           </header>
 
@@ -989,16 +1003,18 @@ export function SettingsWindow({
                         ? `I heard “${wakeHeard}”.`
                         : wakeErr
                           ? 'Wake word is not available'
-                          : wakeLive || isPreview
-                            ? 'Listening for “Hey koko”…'
-                            : 'Starting the listener…'}
+                          : wakeStatus.silent_warning
+                            ? 'Microphone looks silent'
+                            : wakeLive || isPreview
+                              ? 'Listening for “Hey koko” or “koko”…'
+                              : 'Starting the listener…'}
                     </strong>
                     <p>
                       {wakeHeard
                         ? 'Say “Stop koko” while speaking to dismiss me instantly.'
-                        : wakeErr
+                        : wakeErr || wakeStatus.silent_warning
                           ? wakeStatus.detail || 'Use Ctrl+Alt+K instead.'
-                          : 'Runs offline on your PC. Say “Stop koko” anytime to dismiss.'}
+                          : 'Runs offline on your PC with AGC. Say “Stop koko” anytime to dismiss.'}
                     </p>
                     <div className="ob-wake-meter">
                       <div className="ob-meter-fill" ref={wakeBarRef} />
@@ -1159,7 +1175,7 @@ export function SettingsWindow({
 
       {postInstallBanner && (
         <div className="ns-banner" role="status">
-          <span>koko v2.2 installed — review settings or press Ctrl+Alt+K anytime.</span>
+          <span>koko v2.3 installed — review settings or press Ctrl+Alt+K anytime.</span>
           <button type="button" aria-label="Dismiss banner" onClick={() => setPostInstallBanner(false)}>×</button>
         </div>
       )}
@@ -1265,18 +1281,32 @@ export function SettingsWindow({
               <div className="ns-toggle-row">
                 <div>
                   <strong>Wake word (&ldquo;Hey koko&rdquo; / &ldquo;Stop koko&rdquo;)</strong>
-                  <span className={wakeStatus.state === 'error' ? 'warn-txt' : ''}>
-                    {wakeStatus.state === 'listening'
-                      ? `${wakeStatus.engine || 'Zipformer KWS'} · ${selectedMicLabel}`
-                      : wakeStatus.state === 'error' || wakeStatus.state === 'unsupported'
-                        ? wakeStatus.detail
-                        : 'Offline Zipformer neural spotter, zero tokens'}
+                  <span className={wakeStatus.state === 'error' || wakeStatus.silent_warning ? 'warn-txt' : ''}>
+                    {wakeStatus.silent_warning
+                      ? wakeStatus.detail
+                      : wakeStatus.state === 'listening'
+                        ? `${wakeStatus.engine || 'Zipformer KWS'} · ${selectedMicLabel}`
+                        : wakeStatus.state === 'error' || wakeStatus.state === 'unsupported'
+                          ? wakeStatus.detail
+                          : 'Offline Zipformer neural spotter with AGC, zero tokens'}
                   </span>
                 </div>
                 <ToggleSwitch
                   checked={settings.wake_word_enabled}
                   onChange={(v) => void commitSettings({ ...settings, wake_word_enabled: v })}
                   ariaLabel="Toggle wake word"
+                />
+              </div>
+
+              <div className="ns-toggle-row">
+                <div>
+                  <strong>Also wake on just &ldquo;koko&rdquo;</strong>
+                  <span>Triggers with higher confidence threshold to prevent false wakes</span>
+                </div>
+                <ToggleSwitch
+                  checked={settings.wake_allow_solo}
+                  onChange={(v) => void commitSettings({ ...settings, wake_allow_solo: v })}
+                  ariaLabel="Toggle solo koko wake word"
                 />
               </div>
 
@@ -1310,7 +1340,7 @@ export function SettingsWindow({
                     }
                   }}
                 >
-                  {inlineWakeTest ? 'Stop test' : 'Test Hey koko'}
+                  {inlineWakeTest ? 'Stop test' : 'Test wake word'}
                 </button>
               </div>
 
@@ -1602,17 +1632,20 @@ export function SettingsWindow({
             <section className="ns-section ns-diag-card">
               <div className="ns-row-between">
                 <span className="ns-label">System Health &amp; Live Logs</span>
-                <span className="ns-mono-soft">v{diagnostics?.version || '2.2.0'}</span>
+                <span className="ns-mono-soft">v{diagnostics?.version || '2.3.0'}</span>
               </div>
               <div className="ns-diag-chips">
+                <span className={`ns-diag-chip ${diagnostics?.autostart_enabled ? 'is-ok' : 'is-warn'}`}>
+                  Autostart: {diagnostics?.autostart_enabled ? 'ON (Registry)' : 'OFF'}
+                </span>
                 <span className={`ns-diag-chip ${(diagnostics?.has_api_key ?? hasKey) ? 'is-ok' : 'is-warn'}`}>
                   API Key: {(diagnostics?.has_api_key ?? hasKey) ? 'Saved' : 'Missing'}
                 </span>
                 <span className={`ns-diag-chip ${diagnostics?.model_dir ? 'is-ok' : 'is-warn'}`}>
                   KWS Model: {diagnostics?.model_dir ? 'Ready' : 'Missing'}
                 </span>
-                <span className={`ns-diag-chip ${diagnostics?.wake?.state === 'listening' ? 'is-ok' : 'is-muted'}`}>
-                  Mic: {diagnostics?.wake?.mic_name || selectedMicLabel}
+                <span className={`ns-diag-chip ${diagnostics?.wake?.state === 'listening' && !diagnostics?.wake?.silent_warning ? 'is-ok' : 'is-warn'}`}>
+                  Mic: {diagnostics?.wake?.silent_warning ? 'Silent!' : (diagnostics?.wake?.mic_name || selectedMicLabel)}
                 </span>
                 <span className={`ns-diag-chip ${diagnostics?.bridge_ok ? 'is-ok' : 'is-warn'}`}>
                   Bridge: 127.0.0.1:{diagnostics?.bridge_port ?? 47821}

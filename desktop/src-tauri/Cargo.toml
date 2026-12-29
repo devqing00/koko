@@ -1,6 +1,6 @@
 [package]
 name = "koko"
-version = "2.2.0"
+version = "2.3.0"
 description = "koko — tactile, token-efficient Windows screen companion & MCP bridge"
 edition = "2021"
 
@@ -56,6 +56,7 @@ bzip2-rs = "0.1"
 windows = { version = "0.58", features = [
   "Win32_Devices_FunctionDiscovery",
   "Win32_Foundation",
+  "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
   "Win32_Media_Multimedia",
