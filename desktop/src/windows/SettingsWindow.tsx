@@ -187,7 +187,7 @@ const PREVIEW_BRAIN: LocalBrain = {
 };
 
 const PREVIEW_DIAGNOSTICS: DiagnosticsSnapshot = {
-  version: '2.4.0',
+  version: '2.5.0',
   backend: 'gemini',
   has_api_key: true,
   autostart_enabled: true,
@@ -208,7 +208,7 @@ const PREVIEW_DIAGNOSTICS: DiagnosticsSnapshot = {
   log_path: '%LOCALAPPDATA%\\koko\\koko.log',
   hotkeys: ['Ctrl+Alt+K', 'Ctrl+Shift+K', 'Ctrl+Shift+E', 'Ctrl+Shift+Q'],
   recent_logs: [
-    '08:14:02.114 [INFO] [app] --- koko v2.4.0 starting (windows) ---',
+    '08:14:02.114 [INFO] [app] --- koko v2.5.0 starting (windows) ---',
     '08:14:02.142 [INFO] [autostart] enabled HKCU\\Run\\koko = "...\\koko.exe" --minimized',
     '08:14:02.192 [INFO] [win] created settings window (540x680, visible=true, post_install=false)',
     '08:14:02.241 [INFO] [wake] WASAPI opened \'USB Studio Microphone\' (autoconvert-16k-f32, 16000 Hz, 1 ch, f32)',
@@ -887,7 +887,7 @@ export function SettingsWindow({
 
         <section className="ob-main">
           <header className="ob-bar" onPointerDown={dragStart}>
-            <span className="ob-bar-title">Setup · v2.4</span>
+            <span className="ob-bar-title">Setup · v2.5</span>
             <WinControls onClose={closeWindow} onMin={minimizeWindow} />
           </header>
 
@@ -1273,7 +1273,7 @@ export function SettingsWindow({
 
       {postInstallBanner && (
         <div className="ns-banner" role="status">
-          <span>koko v2.4 installed — review settings or press Ctrl+Alt+K anytime.</span>
+          <span>koko v2.5 installed — review settings or press Ctrl+Alt+K anytime.</span>
           <button type="button" aria-label="Dismiss banner" onClick={() => setPostInstallBanner(false)}>×</button>
         </div>
       )}
@@ -1863,7 +1863,7 @@ export function SettingsWindow({
             <section className="ns-section ns-diag-card">
               <div className="ns-row-between">
                 <span className="ns-label">System Health &amp; Live Logs</span>
-                <span className="ns-mono-soft">v{diagnostics?.version || '2.4.0'}</span>
+                <span className="ns-mono-soft">v{diagnostics?.version || '2.5.0'}</span>
               </div>
               <div className="ns-diag-chips">
                 <span className={`ns-diag-chip ${diagnostics?.autostart_enabled ? 'is-ok' : 'is-warn'}`}>

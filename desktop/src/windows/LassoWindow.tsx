@@ -4,14 +4,18 @@ import { ScreenAnnotations, type ScreenAnnotation } from '../components/ScreenAn
 import { ipcInvoke, ipcListen, isTauri } from '../lib/ipc';
 import type { HitRect } from '../lib/schema';
 
+type NormBox = [number, number, number, number];
+
 interface AnnotationsPayload {
   items?: ScreenAnnotation[];
   batch_id?: number;
+  avoid_boxes?: NormBox[];
 }
 
 interface LassoStateResp {
   mode: 'idle' | 'lasso' | 'annotate';
   annotations?: AnnotationsPayload | null;
+  avoid_boxes?: NormBox[];
 }
 
 export function LassoWindow() {
@@ -20,6 +24,7 @@ export function LassoWindow() {
     items: [],
     batchId: 0,
   });
+  const [avoidBoxes, setAvoidBoxes] = useState<NormBox[]>([]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -29,6 +34,9 @@ export function LassoWindow() {
       .then((res) => {
         if (!alive) return;
         setMode(res.mode || 'idle');
+        if (res.avoid_boxes?.length || res.annotations?.avoid_boxes?.length) {
+          setAvoidBoxes(res.avoid_boxes ?? res.annotations?.avoid_boxes ?? []);
+        }
         if (res.annotations?.items?.length) {
           setAnnotations({
             items: res.annotations.items,
@@ -45,6 +53,9 @@ export function LassoWindow() {
 
     void ipcListen<AnnotationsPayload>('koko://annotations', (payload) => {
       if (!alive) return;
+      if (payload.avoid_boxes) {
+        setAvoidBoxes(payload.avoid_boxes);
+      }
       if (payload.items?.length) {
         setAnnotations({
           items: payload.items,
@@ -54,6 +65,11 @@ export function LassoWindow() {
       } else {
         setAnnotations({ items: [], batchId: Date.now() });
       }
+    }).then((u) => unlisteners.push(u));
+
+    void ipcListen<{ avoid_boxes?: NormBox[] }>('koko://annotations-avoid', (payload) => {
+      if (!alive) return;
+      setAvoidBoxes(payload.avoid_boxes ?? []);
     }).then((u) => unlisteners.push(u));
 
     const onKey = (e: KeyboardEvent) => {
@@ -105,7 +121,11 @@ export function LassoWindow() {
         </>
       )}
       {mode === 'annotate' && annotations.items.length > 0 && (
-        <ScreenAnnotations items={annotations.items} batchId={annotations.batchId} />
+        <ScreenAnnotations
+          items={annotations.items}
+          batchId={annotations.batchId}
+          avoidBoxesNorm={avoidBoxes}
+        />
       )}
     </main>
   );

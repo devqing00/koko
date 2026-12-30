@@ -58,7 +58,8 @@ pub mod desktop {
     const SETTINGS_W: f64 = 540.0;
     const SETTINGS_H: f64 = 680.0;
     const HUD_COLLAPSED_W: f64 = 164.0;
-    const HUD_COLLAPSED_H: f64 = 64.0;
+    const HUD_COLLAPSED_H: f64 = 60.0;
+    const HUD_COMPACT_TIGHT_H: f64 = 100.0;
     const HUD_W: f64 = 476.0;
     const HUD_H: f64 = 196.0;
     const HUD_EXPANDED_W: f64 = 524.0;
@@ -77,7 +78,13 @@ pub mod desktop {
                     .map(|h| h.clamp(220.0, HUD_EXPANDED_H))
                     .unwrap_or(HUD_EXPANDED_H),
             ),
-            _ => (HUD_W, HUD_H),
+            _ => (
+                HUD_W,
+                height_opt
+                    .filter(|h| h.is_finite())
+                    .map(|h| h.clamp(92.0, HUD_H))
+                    .unwrap_or(HUD_COMPACT_TIGHT_H),
+            ),
         }
     }
 
@@ -166,6 +173,137 @@ pub mod desktop {
             );
         }
         (0.0, 0.0, 1280.0, 760.0, 1.0)
+    }
+
+    /// Returns `(pos_x, pos_y, width, height, scale)` in PHYSICAL pixels for the FULL monitor
+    /// containing the cursor (INCLUDING the taskbar!) so the annotation overlay matches BitBlt 1:1.
+    fn active_monitor_full_rect(app: &AppHandle) -> (i32, i32, u32, u32, f64) {
+        if let Some((cx, cy)) = system_ctl::get_cursor_pos() {
+            if let Ok(monitors) = app.available_monitors() {
+                for mon in monitors {
+                    let pos = mon.position();
+                    let sz = mon.size();
+                    if cx >= pos.x
+                        && cx < pos.x + sz.width as i32
+                        && cy >= pos.y
+                        && cy < pos.y + sz.height as i32
+                    {
+                        return (pos.x, pos.y, sz.width, sz.height, mon.scale_factor().max(0.5));
+                    }
+                }
+            }
+        }
+        if let Ok(Some(mon)) = app.primary_monitor() {
+            let pos = mon.position();
+            let sz = mon.size();
+            return (pos.x, pos.y, sz.width, sz.height, mon.scale_factor().max(0.5));
+        }
+        (0, 0, 1280, 800, 1.0)
+    }
+
+    /// Excludes Koko's own overlay windows from GDI BitBlt / desktop capture so Koko NEVER
+    /// photographs its own HUD, cards, or SVG arrows and gets confused by them.
+    fn apply_exclude_from_capture(win: &WebviewWindow) {
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+            };
+            if let Ok(raw) = win.hwnd() {
+                let hwnd = HWND(raw.0 as *mut c_void);
+                let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = win;
+        }
+    }
+
+    fn set_hud_rect_no_activate(win: &WebviewWindow, x: f64, y: f64, w: f64, h: f64) {
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+            };
+            let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+            if let Ok(raw) = win.hwnd() {
+                let hwnd = HWND(raw.0 as *mut c_void);
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        (x * scale).round() as i32,
+                        (y * scale).round() as i32,
+                        (w * scale).round() as i32,
+                        (h * scale).round() as i32,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    )
+                };
+                return;
+            }
+        }
+        let _ = win.set_position(LogicalPosition::new(x, y));
+        let _ = win.set_size(LogicalSize::new(w, h));
+    }
+
+    /// Cloaks Koko overlays during OS automation WITHOUT calling `hud.hide()` (keeps Live WebAudio alive).
+    fn enter_action_stealth_sync(app: &AppHandle) {
+        if let Some(win) = app.get_webview_window("hud") {
+            let _ = win.set_ignore_cursor_events(true);
+            let _ = win.emit("koko://stealth", json!({ "active": true }));
+        }
+        for slot in 0..3 {
+            if let Some(card) = app.get_webview_window(&format!("card-{slot}")) {
+                let _ = card.hide();
+            }
+        }
+    }
+
+    /// Restores Koko HUD as the compact non-intrusive Orb without stealing keyboard focus.
+    fn exit_action_stealth_sync(app: &AppHandle, state: &Arc<AppState>, restore_mode: &str) {
+        if let Some(win) = app.get_webview_window("hud") {
+            let _ = win.set_ignore_cursor_events(false);
+            let (new_w, new_h) = hud_dims_for(restore_mode, None);
+            let (wx, wy, ww, wh, fallback_scale) = active_monitor_work_area(app);
+            let scale = win.scale_factor().unwrap_or(fallback_scale).max(0.5);
+            let (anchor_cx, anchor_bottom) = match (win.outer_position(), win.outer_size()) {
+                (Ok(pos), Ok(sz)) => (
+                    pos.x as f64 / scale + (sz.width as f64 / scale) * 0.5,
+                    pos.y as f64 / scale + (sz.height as f64 / scale),
+                ),
+                _ => (wx + ww * 0.5, wy + wh - 14.0),
+            };
+            let min_x = wx + 10.0;
+            let max_x = (wx + ww - new_w - 10.0).max(min_x);
+            let min_y = wy + 10.0;
+            let max_y = (wy + wh - new_h - 10.0).max(min_y);
+            let x = (anchor_cx - new_w * 0.5).clamp(min_x, max_x);
+            let y = (anchor_bottom - new_h).clamp(min_y, max_y);
+            if let Ok(mut hh) = state.hud_height.lock() {
+                *hh = new_h;
+            }
+            set_hud_rect_no_activate(&win, x, y, new_w, new_h);
+            let _ = win.emit(
+                "koko://stealth",
+                json!({ "active": false, "mode": restore_mode }),
+            );
+        }
+        let has_cards = state
+            .active_deck
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|d| d["cards"].as_array().map(|a| a.len().min(3))))
+            .unwrap_or(0);
+        for slot in 0..has_cards {
+            if let Some(card) = app.get_webview_window(&format!("card-{slot}")) {
+                let _ = card.show();
+            }
+        }
     }
 
     fn settings_dims_for(wizard: bool) -> (f64, f64) {
@@ -346,12 +484,12 @@ pub mod desktop {
     fn position_hud_bottom_center(app: &AppHandle, win: &WebviewWindow) {
         let (wx, wy, ww, wh, _scale) = active_monitor_work_area(app);
         let x = wx + (ww - HUD_W) * 0.5;
-        let y = wy + wh - HUD_H - 14.0;
+        let y = wy + wh - HUD_COMPACT_TIGHT_H - 14.0;
         let _ = win.set_position(LogicalPosition::new(x, y));
-        let _ = win.set_size(LogicalSize::new(HUD_W, HUD_H));
+        let _ = win.set_size(LogicalSize::new(HUD_W, HUD_COMPACT_TIGHT_H));
         if let Some(st) = app.try_state::<Arc<AppState>>() {
             if let Ok(mut hh) = st.hud_height.lock() {
-                *hh = HUD_H;
+                *hh = HUD_COMPACT_TIGHT_H;
             }
         }
     }
@@ -363,7 +501,7 @@ pub mod desktop {
         }
         let (wx, wy, ww, wh, _scale) = active_monitor_work_area(app);
         let x = wx + (ww - HUD_W) * 0.5;
-        let y = wy + wh - HUD_H - 14.0;
+        let y = wy + wh - HUD_COMPACT_TIGHT_H - 14.0;
 
         let builder = WebviewWindowBuilder::new(
             app,
@@ -371,7 +509,7 @@ pub mod desktop {
             WebviewUrl::App("index.html#hud".into()),
         )
         .title("koko")
-        .inner_size(HUD_W, HUD_H)
+        .inner_size(HUD_W, HUD_COMPACT_TIGHT_H)
         .position(x, y)
         .transparent(true)
         .decorations(false)
@@ -383,6 +521,7 @@ pub mod desktop {
         .focused(show_now && focus);
         let win = build_window_logged(builder, "hud")?;
         let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
+        apply_exclude_from_capture(&win);
         log::info("win", format!("created hud window (visible={show_now})"));
         Some(win)
     }
@@ -395,6 +534,8 @@ pub mod desktop {
                 let _ = existing.emit("koko://hud-shown", json!({}));
             }
             let _ = existing.set_background_color(Some(Color(0, 0, 0, 0)));
+            let _ = existing.set_ignore_cursor_events(false);
+            let _ = existing.emit("koko://stealth", json!({ "active": false }));
             let _ = existing.show();
             if focus {
                 let _ = existing.set_focus();
@@ -414,11 +555,11 @@ pub mod desktop {
 
     /// Computes non-overlapping spatial positions for visible cards. Cards with `anchor_x`/`anchor_y`
     /// (0..1000) sit beside the referenced screen point; unanchored cards stay cleanly in a 2-column
-    /// margin avoiding the bottom-center HUD on 1280x720 / 1366x768 / 1080p screens.
+    /// margin avoiding the bottom-center HUD and any active screen annotation targets.
     fn compute_card_positions(app: &AppHandle, state: &AppState) -> [(f64, f64); 3] {
         let (wx, wy, ww, wh, _scale) = active_monitor_work_area(app);
         let heights = state.card_heights.lock().map(|h| *h).unwrap_or([CARD_DEFAULT_H; 3]);
-        let hud_h = state.hud_height.lock().map(|h| *h).unwrap_or(HUD_H);
+        let hud_h = state.hud_height.lock().map(|h| *h).unwrap_or(HUD_COMPACT_TIGHT_H);
         let hud_w = HUD_EXPANDED_W.max(HUD_W);
         let hud_top = wy + wh - hud_h - 24.0;
         let hud_left = wx + (ww - hud_w) * 0.5;
@@ -443,6 +584,27 @@ pub mod desktop {
             })
             .unwrap_or([None; 3]);
 
+        // Treat active annotation target coordinates as small exclusion boxes so cards don't cover pointers
+        let mut obstacles: Vec<(f64, f64, f64, f64)> = state
+            .annotations
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .and_then(|v| v["items"].as_array().cloned())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|it| {
+                        let nx = it["x"].as_f64()?;
+                        let ny = it["y"].as_f64()?;
+                        let ax = wx + (nx.clamp(0.0, 1000.0) / 1000.0) * ww;
+                        let ay = wy + (ny.clamp(0.0, 1000.0) / 1000.0) * wh;
+                        Some((ax - 32.0, ay - 32.0, 64.0, 64.0))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let top_pad = wy + 20.0;
         let bottom_limit = wy + wh - 20.0;
         let min_x = wx + 18.0;
@@ -458,7 +620,7 @@ pub mod desktop {
         };
 
         let mut coords = [(col0_x, top_pad); 3];
-        let mut placed: Vec<(f64, f64, f64, f64)> = Vec::new();
+        let mut placed: Vec<(f64, f64, f64, f64)> = std::mem::take(&mut obstacles);
         let mut col = 0usize;
         let mut y = top_pad;
 
@@ -509,8 +671,8 @@ pub mod desktop {
             }
             let final_x = if col == 0 { col0_x } else { col1_x };
             let mut final_y = y.min(max_y);
-            // Bump down past any already-placed anchored card in the same column
-            for _ in 0..4 {
+            // Bump down past any already-placed anchored card or annotation target in the same column
+            for _ in 0..5 {
                 if let Some(&p) = placed.iter().find(|&&p| overlaps_rect(final_x, final_y, CARD_W, h, p)) {
                     let next_y = p.1 + p.3 + CARD_GAP;
                     if next_y + h <= bottom_limit {
@@ -533,6 +695,44 @@ pub mod desktop {
         coords
     }
 
+    fn collect_koko_avoid_boxes(app: &AppHandle, state: &AppState) -> Vec<[i32; 4]> {
+        let (mx, my, mw, mh, _scale) = active_monitor_full_rect(app);
+        let mw_f = mw.max(1) as f64;
+        let mh_f = mh.max(1) as f64;
+        let stealth_on = state.stealth_depth.load(Ordering::SeqCst) > 0;
+        let mut boxes = Vec::new();
+        for label in ["hud", "card-0", "card-1", "card-2"] {
+            if label == "hud" && stealth_on {
+                continue;
+            }
+            let Some(win) = app.get_webview_window(label) else { continue };
+            if !win.is_visible().unwrap_or(false) {
+                continue;
+            }
+            if let (Ok(pos), Ok(sz)) = (win.outer_position(), win.outer_size()) {
+                let x = ((pos.x - mx) as f64 / mw_f * 1000.0).round() as i32;
+                let y = ((pos.y - my) as f64 / mh_f * 1000.0).round() as i32;
+                let w = (sz.width as f64 / mw_f * 1000.0).round() as i32;
+                let h = (sz.height as f64 / mh_f * 1000.0).round() as i32;
+                let bx = x.clamp(0, 995);
+                let by = y.clamp(0, 995);
+                let bw = w.clamp(0, 1000 - bx);
+                let bh = h.clamp(0, 1000 - by);
+                if bw > 0 && bh > 0 {
+                    boxes.push([bx, by, bw, bh]);
+                }
+            }
+        }
+        boxes
+    }
+
+    fn emit_annotations_avoid(app: &AppHandle, state: &AppState) {
+        if let Some(lasso) = app.get_webview_window("lasso") {
+            let avoid = collect_koko_avoid_boxes(app, state);
+            let _ = lasso.emit("koko://annotations-avoid", json!({ "avoid_boxes": avoid }));
+        }
+    }
+
     fn reflow_cards(app: &AppHandle, state: &AppState) {
         let coords = compute_card_positions(app, state);
         for slot in 0..3 {
@@ -543,6 +743,7 @@ pub mod desktop {
                 }
             }
         }
+        emit_annotations_avoid(app, state);
     }
 
     async fn show_deck_windows_safe(app: AppHandle, state: Arc<AppState>, deck: Value) {
@@ -607,6 +808,7 @@ pub mod desktop {
                         .focused(false);
                         let w = build_window_logged(builder, &label_c)?;
                         let _ = w.set_background_color(Some(Color(0, 0, 0, 0)));
+                        apply_exclude_from_capture(&w);
                         Some(w)
                     })
                     .await
@@ -646,9 +848,10 @@ pub mod desktop {
     }
 
     fn fit_lasso_to_active_monitor(app: &AppHandle, win: &WebviewWindow) {
-        let (wx, wy, ww, wh, scale) = active_monitor_work_area(app);
-        let _ = win.set_position(PhysicalPosition::new((wx * scale) as i32, (wy * scale) as i32));
-        let _ = win.set_size(PhysicalSize::new((ww * scale) as u32, (wh * scale) as u32));
+        // FULL monitor bounds (including taskbar!) so 0..1000 annotation coordinates align 1:1 with BitBlt & UIA.
+        let (mx, my, mw, mh, _scale) = active_monitor_full_rect(app);
+        let _ = win.set_position(PhysicalPosition::new(mx, my));
+        let _ = win.set_size(PhysicalSize::new(mw, mh));
     }
 
     async fn ensure_lasso_window_safe(app: AppHandle) -> Option<WebviewWindow> {
@@ -679,6 +882,7 @@ pub mod desktop {
             .focused(false);
             let win = build_window_logged(builder, "lasso")?;
             let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
+            apply_exclude_from_capture(&win);
             fit_lasso_to_active_monitor(&app_c, &win);
             Some(win)
         })
@@ -699,11 +903,15 @@ pub mod desktop {
         }
     }
 
-    async fn show_annotation_layer_safe(app: AppHandle, state: Arc<AppState>, payload: Value) {
+    async fn show_annotation_layer_safe(app: AppHandle, state: Arc<AppState>, mut payload: Value) {
         let ttl_sec = payload["ttl_sec"].as_u64().unwrap_or(12).clamp(2, 60);
         let batch_id = payload["batch_id"].as_u64().unwrap_or_else(now_epoch_ms);
         if let Ok(mut m) = state.lasso_mode.lock() {
             *m = "annotate".into();
+        }
+        let avoid = collect_koko_avoid_boxes(&app, &state);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("avoid_boxes".into(), json!(avoid));
         }
         if let Some(win) = ensure_lasso_window_safe(app.clone()).await {
             let _ = win.set_ignore_cursor_events(true);
@@ -827,6 +1035,9 @@ pub mod desktop {
                 let mut last_x = -9999i32;
                 let mut last_y = -9999i32;
                 loop {
+                    if let Some(st) = app.try_state::<Arc<AppState>>() {
+                        system_ctl::update_last_external_window(&st);
+                    }
                     let hud_vis = app
                         .get_webview_window("hud")
                         .and_then(|w| w.is_visible().ok())
@@ -1307,13 +1518,17 @@ pub mod desktop {
             if let Some(last) = fresh_lasso {
                 req.image_base64 = Some(last.base64_jpeg);
                 req.dhash = Some(last.dhash);
-            } else if let Ok(Ok(enc)) = tokio::task::spawn_blocking(|| {
-                capture::capture_screen_compact(None, 1152, 74)
-            })
-            .await
-            {
-                req.image_base64 = Some(enc.base64_jpeg);
-                req.dhash = Some(enc.dhash);
+            } else if !gemini::should_act_on_screen(&req.prompt) {
+                let st_c = state.inner().clone();
+                if let Ok(Ok(enc)) = tokio::task::spawn_blocking(move || {
+                    system_ctl::restore_external_focus(&st_c);
+                    capture::capture_screen_compact(None, 1152, 74)
+                })
+                .await
+                {
+                    req.image_base64 = Some(enc.base64_jpeg);
+                    req.dhash = Some(enc.dhash);
+                }
             }
         }
 
@@ -1495,14 +1710,15 @@ pub mod desktop {
     }
 
     #[tauri::command]
-    fn get_lasso_state(state: State<'_, Arc<AppState>>) -> Value {
+    fn get_lasso_state(app: AppHandle, state: State<'_, Arc<AppState>>) -> Value {
         let mode = state
             .lasso_mode
             .lock()
             .map(|m| m.clone())
             .unwrap_or_else(|_| "idle".into());
         let annotations = state.annotations.lock().ok().and_then(|g| g.clone());
-        json!({ "mode": mode, "annotations": annotations })
+        let avoid_boxes = collect_koko_avoid_boxes(&app, &state);
+        json!({ "mode": mode, "annotations": annotations, "avoid_boxes": avoid_boxes })
     }
 
     #[tauri::command]
@@ -1692,6 +1908,13 @@ pub mod desktop {
                                 tauri::async_runtime::spawn(async move {
                                     summon_hud_safe(h2, None, true).await;
                                 });
+                            }
+                            "enter_stealth" => {
+                                enter_action_stealth_sync(&h);
+                            }
+                            "exit_stealth" => {
+                                let mode = payload["mode"].as_str().unwrap_or("collapsed");
+                                exit_action_stealth_sync(&h, &st, mode);
                             }
                             _ => {}
                         }

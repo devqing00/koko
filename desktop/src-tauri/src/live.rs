@@ -64,13 +64,17 @@ fn build_system_prompt(user_name: &str) -> String {
         "You are koko, a fast, sharp, real-time voice and Windows desktop companion.{who} \
 Speak naturally in 1-3 short sentences unless asked for depth. If interrupted, immediately drop the old thought and handle the new request. \
 EXECUTION RULES (be sharp, act on the first try): \
-- To minimize/maximize/restore/close/snap/focus windows, use `control_window`. \
-- To click or type into a labeled button, tab, menu, link, or input, prefer `interact_ui` (exact native UI Automation) over blind `click_at`. \
+- NEVER call `control_window(action: \"close\")` to close an in-app sidebar, drawer, modal, or message info pane — click its Close/Back button via `interact_ui` or press `Escape`! Only pass `confirm_whole_app: true` when the user explicitly asks to quit/exit the entire application. \
+- To minimize/maximize/restore/snap/focus whole windows, use `control_window`. \
+- To click or type into a labeled button, tab, menu, link, chat row, or input, prefer `interact_ui` (exact native UI Automation) over blind `click_at`. \
+- NEVER send blind `Ctrl+A` on whole web/Electron pages (like WhatsApp). When typing into an input field, call `type_text` with `target` (or `x,y`) and `clear_first: false` unless explicitly replacing existing input text. \
+- For chat apps like WhatsApp: first click the specific chat row to open it, then target the bottom message input (`Type a message`), never Koko's own HUD. Koko automatically enters stealth mode (hiding its overlay while keeping voice alive) during OS actions and returns as the compact Orb afterward. \
+- Use `drag_mouse` for dragging sliders, panes, or selections. \
 - To open apps, folders, Windows Settings pages, or websites, use `open_app_or_url` (accepts names like 'VS Code', 'Downloads', 'Bluetooth settings', 'youtube.com'). \
 - For files, processes, git, builds, math checks, system info, or fast automation, use `run_cli` (PowerShell). \
-- Every action tool returns a fresh post_action screenshot and UI elements — inspect it immediately to verify the task actually succeeded before saying Done! \
+- Every action tool returns a fresh `post_action` screenshot, `cursor_norm`, `under_cursor`, `ui_elements`, and `taskbar_elements` — inspect it immediately to verify the task actually succeeded before saying Done! \
 VISUAL & ANNOTATION RULES: \
-- When asked WHERE something is or to explain a UI element/clause/bug on screen, call `annotate_screen` with `callout` (curved SVG arrow + wrapped explanation plaque), `arrow` (set target `target` or `x,y`), `text` (floating on-screen note), `box`, `circle`, or `pin`. \
+- When asked WHERE something is or to explain a UI element/icon/clause/bug on screen, call `annotate_screen` with `target` (exact UI element or taskbar icon name like 'WhatsApp icon' or 'Docker Desktop') or `box_2d: [ymin, xmin, ymax, xmax]` (0..1000) so the curved SVG arrow and reticle stop cleanly at the outer edge of the target. \
 - When comparing options, summarizing a page, debugging code, or explaining flows, call `show_visual` with 1-3 crisp cards (`takeaway`, `diagram` with `flow`/`graph`/`timeline`/`bars`, `table`, `formula`, `code_diff`). Set `anchor_x`/`anchor_y` (0..1000) to place a card beside the relevant region. \
 - Use `remember_fact` when the user shares a lasting preference/workflow/location, and `recall_memory` to search prior local memory.{brain_block}"
     )
@@ -536,34 +540,34 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
     // Non-blocking screen frame channel so capture_screen_compact NEVER stalls audio streaming
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<(String, String)>();
     let capture_in_flight = Arc::new(AtomicBool::new(false));
-    let last_dhash = Arc::new(std::sync::Mutex::new(String::new()));
+    let last_sig = Arc::new(std::sync::Mutex::new(capture::ScreenSignature::default()));
 
     let spawn_capture = |force: bool| {
         if capture_in_flight.swap(true, Ordering::SeqCst) {
             return;
         }
         let flag = capture_in_flight.clone();
-        let dhash_store = last_dhash.clone();
+        let sig_store = last_sig.clone();
         let ftx = frame_tx.clone();
         let st = state.clone();
         tokio::task::spawn_blocking(move || {
             if let Ok(enc) = capture::capture_screen_compact(None, 1024, 72) {
-                let same = if force {
-                    false
+                let changed = if force {
+                    true
                 } else {
-                    dhash_store
+                    sig_store
                         .lock()
-                        .map(|prev| !prev.is_empty() && capture::is_same_screen(&prev, &enc.dhash))
-                        .unwrap_or(false)
+                        .map(|prev| capture::has_meaningful_screen_change(&prev, &enc.signature))
+                        .unwrap_or(true)
                 };
-                if same {
+                if !changed {
                     if let Ok(mut ledger) = st.ledger.lock() {
                         ledger.record_skipped_screen();
                         ledger.save();
                     }
                 } else {
-                    if let Ok(mut g) = dhash_store.lock() {
-                        *g = enc.dhash.clone();
+                    if let Ok(mut g) = sig_store.lock() {
+                        *g = enc.signature.clone();
                     }
                     let _ = ftx.send((enc.dhash, enc.base64_jpeg));
                 }
@@ -585,6 +589,8 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
     let mut last_frame_check_ms = now_epoch_ms();
     let mut last_activity_ms = now_epoch_ms();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut vision_tick = tokio::time::interval(Duration::from_millis(1200));
+    vision_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut user_turn_id: u64 = 1;
     let mut model_turn_id: u64 = 1;
     let mut user_turn_buf = String::new();
@@ -605,6 +611,19 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                         ).await;
                         let _ = g_sink.send(GoogleWsMsg::Close(None)).await;
                         break 'session;
+                    }
+                }
+                _ = vision_tick.tick() => {
+                    let now = now_epoch_ms();
+                    let recent_activity = now.saturating_sub(last_activity_ms) <= 45_000;
+                    let cur_hwnd = system_ctl::best_external_hwnd(Some(&state)).unwrap_or(0);
+                    let hwnd_changed = last_sig
+                        .lock()
+                        .map(|prev| prev.active_hwnd != 0 && cur_hwnd != 0 && prev.active_hwnd != cur_hwnd)
+                        .unwrap_or(false);
+                    if (recent_activity || hwnd_changed) && now.saturating_sub(last_frame_check_ms) >= 900 {
+                        last_frame_check_ms = now;
+                        spawn_capture(false);
                     }
                 }
                 Some((_dhash, jpg_b64)) = frame_rx.recv() => {
@@ -679,7 +698,7 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                             if pcm_has_speech(&pcm_bytes) {
                                 let now = now_epoch_ms();
                                 last_activity_ms = now;
-                                if now.saturating_sub(last_frame_check_ms) >= 3_000 {
+                                if now.saturating_sub(last_frame_check_ms) >= 800 {
                                     last_frame_check_ms = now;
                                     spawn_capture(false);
                                 }
@@ -814,7 +833,7 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                                 let now = now_epoch_ms();
                                 last_activity_ms = now;
                                 if user_turn_buf.is_empty()
-                                    && now.saturating_sub(last_frame_check_ms) >= 1_200
+                                    && now.saturating_sub(last_frame_check_ms) >= 800
                                 {
                                     last_frame_check_ms = now;
                                     spawn_capture(false);
@@ -934,6 +953,7 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                     }
 
                     if let Some(calls) = v["toolCall"]["functionCalls"].as_array() {
+                        last_activity_ms = now_epoch_ms();
                         let _ = send_json(&mut client_tx, json!({ "type": "state", "phase": "acting" })).await;
                         let allow_now = state.settings.lock().map(|s| s.allow_agent_actions).unwrap_or(false);
                         let calls_owned = calls.clone();
@@ -941,6 +961,25 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
 
                         // Run ALL OS tool calls / screen captures on blocking pool so Tokio never stalls!
                         let (responses, fresh_frames) = tokio::task::spawn_blocking(move || {
+                            let has_os_action = calls_owned.iter().any(|fc| {
+                                matches!(
+                                    fc["name"].as_str().unwrap_or(""),
+                                    "control_window"
+                                        | "focus_window"
+                                        | "interact_ui"
+                                        | "click_at"
+                                        | "drag_mouse"
+                                        | "type_text"
+                                        | "press_hotkey"
+                                        | "scroll_screen"
+                                        | "open_app_or_url"
+                                )
+                            });
+                            let _stealth = if has_os_action && allow_now {
+                                Some(system_ctl::ActionStealthGuard::enter(&st_tool))
+                            } else {
+                                None
+                            };
                             let mut responses = Vec::new();
                             let mut frames = Vec::new();
                             for fc in calls_owned {

@@ -431,6 +431,8 @@ pub struct AppState {
     pub agy_daemon: tokio::sync::Mutex<Option<crate::agy::AgyDaemon>>,
     pub card_heights: Mutex<[f64; 3]>,
     pub hud_height: Mutex<f64>,
+    pub last_external_hwnd: AtomicU64,
+    pub stealth_depth: AtomicU64,
 }
 
 impl AppState {
@@ -452,7 +454,9 @@ impl AppState {
             live_tx: Mutex::new(None),
             agy_daemon: tokio::sync::Mutex::new(None),
             card_heights: Mutex::new([220.0; 3]),
-            hud_height: Mutex::new(196.0),
+            hud_height: Mutex::new(100.0),
+            last_external_hwnd: AtomicU64::new(0),
+            stealth_depth: AtomicU64::new(0),
         })
     }
 

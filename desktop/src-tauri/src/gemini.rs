@@ -22,15 +22,19 @@ Card kinds (pick what communicates fastest; avoid walls of text):
 If math/numbers/units need calculation, run code execution first and set checked_by_code:true. Otherwise omit fluff and keep every field tight."#;
 
 const AGENT_SYSTEM_PROMPT: &str = r#"You are koko, a fast, sharp Windows desktop agent.
-You see the user's screen AND native UI Automation controls (`ui_elements`).
-Coordinates for click_at/move_koko/annotate_screen are normalized 0..1000 (top-left=0,0, bottom-right=1000,1000).
+You see the user's live screen (with cursor pointer overlay), `cursor_norm`, `under_cursor`, active window UI Automation controls (`ui_elements`), and taskbar icons (`taskbar_elements`).
+Coordinates for click_at/drag_mouse/move_koko/annotate_screen are normalized 0..1000 across the FULL active monitor INCLUDING the taskbar (top-left=0,0, bottom-right=1000,1000).
 Act accurately on the first try:
-- Use `control_window` for minimize/maximize/restore/close/snap/focus.
-- Prefer `interact_ui` (exact native button/input/tab/menu name) over blind `click_at`.
+- NEVER call `control_window(action: "close")` to close an in-app sidebar, drawer, modal, or message info pane — click its Close/Back button via `interact_ui` or press `Escape`! Only pass `confirm_whole_app: true` when the user explicitly asks to exit/quit the entire app.
+- Use `control_window` for minimize/maximize/restore/snap/focus (or whole-app close with `confirm_whole_app: true`).
+- Prefer `interact_ui` (exact native button/input/tab/menu/chat row name) over blind `click_at`.
+- NEVER send blind `Ctrl+A` on whole web/Electron pages (like WhatsApp). Use `type_text` with `target` (or `x,y`) and `clear_first: false` unless explicitly replacing existing input text.
+- For chat apps like WhatsApp: first click the specific chat row, then target the bottom message input (`Type a message`), never Koko's own overlay. Koko automatically hides in stealth mode during OS actions and returns as the compact Orb afterward.
+- Use `drag_mouse` for dragging sliders, panes, or selections.
 - Use `open_app_or_url` for apps, folders, Windows Settings pages, or websites.
 - Use `run_cli` (PowerShell) for file, process, build, system, or CLI tasks.
-- Every action returns `post_action` (active_window + ui_elements + fresh screenshot) — verify it worked!
-- For "where is / show me / explain on screen", use `annotate_screen` with `callout` (curved SVG arrow + wrapped explanation), `arrow` (set `target` or `x,y`), `text` (floating on-screen note), `box`, `circle`, or `pin`.
+- Every action returns `post_action` (active_window + cursor_norm + under_cursor + ui_elements + taskbar_elements + fresh screenshot) — verify it worked!
+- For "where is / show me / explain on screen", use `annotate_screen` with `target` (UI element or taskbar icon name like "WhatsApp icon" or "Docker Desktop") or `box_2d: [ymin, xmin, ymax, xmax]` (0..1000) so the curved SVG arrow and reticle stop precisely at the target edge.
 - Use `show_visual` with optional `anchor_x`/`anchor_y` to place smart cards beside the target area; use `remember_fact` / `recall_memory` for local memory.
 Reply concisely in plain text describing what you verified."#;
 
@@ -236,7 +240,7 @@ pub fn extract_json_object(raw: &str) -> Result<Value, String> {
         .map_err(|e| format!("Invalid JSON in model reply: {e}"))
 }
 
-/// Multi-step direct screen-action agent (up to 5 turns) using `gemini-3.8-flash` function calling.
+/// Multi-step direct screen-action agent (up to 8 turns) using `gemini-3.8-flash` function calling.
 pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) -> Result<AskResponse, String> {
     state.agent_abort.store(false, Ordering::SeqCst);
 
@@ -244,14 +248,28 @@ pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) ->
         let s = state.settings.lock().map_err(|_| "settings lock poisoned")?;
         (s.allow_agent_actions, s.daily_budget_usd)
     };
+    let _stealth = if allow_actions {
+        Some(system_ctl::ActionStealthGuard::enter(state))
+    } else {
+        system_ctl::restore_external_focus(state);
+        None
+    };
+
     let model_chain = build_model_chain("gemini-3.8-flash");
     let initial_img = match req.image_base64.clone().filter(|s| !s.is_empty()) {
         Some(b64) => Some(b64),
-        None => capture::capture_screen_compact(None, 1024, 72).ok().map(|e| e.base64_jpeg),
+        None => capture::capture_screen_compact(None, 1024, 74).ok().map(|e| e.base64_jpeg),
     };
     let active_win = system_ctl::active_window();
     let active_title = active_win.as_ref().map(|w| w.title.clone()).unwrap_or_default();
-    let ui_elements = crate::uia::snapshot_window_elements(active_win.as_ref().map(|w| w.hwnd), 32);
+    let target_hwnd = active_win
+        .as_ref()
+        .map(|w| w.hwnd)
+        .or_else(|| system_ctl::best_external_hwnd(Some(state)));
+    let ui_elements = crate::uia::snapshot_window_elements(target_hwnd, 64);
+    let taskbar_elements = crate::uia::snapshot_taskbar_elements(20);
+    let cursor_norm = system_ctl::cursor_norm();
+    let under_cursor = crate::uia::element_under_cursor();
     let brain_ctx = memory::relevant_brain_context(&active_title, &req.prompt);
 
     let mut first_parts = Vec::new();
@@ -261,11 +279,17 @@ pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) ->
         }));
     }
     let ui_json = serde_json::to_string(&ui_elements).unwrap_or_else(|_| "[]".into());
+    let taskbar_json = serde_json::to_string(&taskbar_elements).unwrap_or_else(|_| "[]".into());
+    let cursor_json = serde_json::to_string(&cursor_norm).unwrap_or_else(|_| "null".into());
+    let under_cursor_json = serde_json::to_string(&under_cursor).unwrap_or_else(|_| "null".into());
     let prompt_block = if brain_ctx.is_empty() {
-        format!("Active window: {active_title}\nUI elements: {ui_json}\nUser command: {}", req.prompt)
+        format!(
+            "Active window: {active_title}\nCursor (0..1000): {cursor_json}\nUnder cursor: {under_cursor_json}\nUI elements: {ui_json}\nTaskbar elements: {taskbar_json}\nUser command: {}",
+            req.prompt
+        )
     } else {
         format!(
-            "Active window: {active_title}\nUI elements: {ui_json}\nLocal memory:\n{brain_ctx}\nUser command: {}",
+            "Active window: {active_title}\nCursor (0..1000): {cursor_json}\nUnder cursor: {under_cursor_json}\nUI elements: {ui_json}\nTaskbar elements: {taskbar_json}\nLocal memory:\n{brain_ctx}\nUser command: {}",
             req.prompt
         )
     };
@@ -282,7 +306,7 @@ pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) ->
     let mut final_text = String::new();
     let mut last_model_used = model_chain[0].clone();
 
-    for _step in 0..5 {
+    for _step in 0..8 {
         if state.agent_abort.load(Ordering::SeqCst) {
             final_text = "Stopped action sequence.".into();
             break;
@@ -340,7 +364,18 @@ pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) ->
             if name == "show_visual" {
                 visual_pushed = true;
             }
-            if matches!(name, "click_at" | "type_text" | "press_hotkey" | "scroll_screen" | "open_app_or_url" | "focus_window") {
+            if matches!(
+                name,
+                "click_at"
+                    | "drag_mouse"
+                    | "interact_ui"
+                    | "control_window"
+                    | "type_text"
+                    | "press_hotkey"
+                    | "scroll_screen"
+                    | "open_app_or_url"
+                    | "focus_window"
+            ) {
                 did_os_input = true;
             }
             action_log.push(name.to_string());

@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SettingsWindow } from './windows/SettingsWindow';
 import { HudWindow, type HudMessage, type HudMode } from './windows/HudWindow';
 import { CardWindow } from './windows/CardWindow';
 import { LassoWindow } from './windows/LassoWindow';
 import { VisualStage } from './components/VisualStage';
-import { ScreenAnnotations, type ScreenAnnotation } from './components/ScreenAnnotations';
+import { ScreenAnnotations, type ScreenAnnotation, type ScreenRectPx } from './components/ScreenAnnotations';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DEMO_SCENARIOS, type DemoScenario } from './lib/demoDecks';
 import { isTauri } from './lib/ipc';
@@ -19,6 +19,7 @@ const PREVIEW_ANNOTATIONS: Record<string, ScreenAnnotation[]> = {
       kind: 'callout',
       x: 432,
       y: 448,
+      target_box: [368, 422, 134, 52],
       title: 'Auto-renew jump',
       label: 'Starter $12/mo jumps to $29/mo (+142%) unless you cancel 30 days ahead.',
     },
@@ -36,6 +37,7 @@ const PREVIEW_ANNOTATIONS: Record<string, ScreenAnnotation[]> = {
       kind: 'callout',
       x: 382,
       y: 356,
+      target_box: [48, 318, 332, 72],
       title: '2,410 ms bottleneck',
       label: '20 uploads run one after another. Promise.all drops it to ~180 ms.',
     },
@@ -45,6 +47,7 @@ const PREVIEW_ANNOTATIONS: Record<string, ScreenAnnotation[]> = {
       kind: 'callout',
       x: 446,
       y: 322,
+      target_box: [376, 296, 140, 52],
       title: '8.0% APR',
       label: 'Compounded annually across 5 years = $10,560.',
     },
@@ -54,6 +57,7 @@ const PREVIEW_ANNOTATIONS: Record<string, ScreenAnnotation[]> = {
       kind: 'callout',
       x: 380,
       y: 280,
+      target_box: [298, 250, 164, 60],
       title: 'UIA + Local Brain',
       label: 'Snaps arrows straight onto native Windows controls with zero guessing.',
     },
@@ -153,6 +157,9 @@ function BrowserPreviewShowcase() {
   const [selection, setSelection] = useState<string | null>(null);
   const [batchId, setBatchId] = useState(1);
   const gazeRef = useRef<{ x: number; y: number } | null>(null);
+  const desktopRef = useRef<HTMLDivElement | null>(null);
+  const [liveAnnotations, setLiveAnnotations] = useState<ScreenAnnotation[]>(PREVIEW_ANNOTATIONS[DEMO_SCENARIOS[0].id] ?? []);
+  const [avoidRects, setAvoidRects] = useState<ScreenRectPx[]>([]);
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
@@ -161,6 +168,86 @@ function BrowserPreviewShowcase() {
     window.addEventListener('pointermove', onMove, { passive: true });
     return () => window.removeEventListener('pointermove', onMove);
   }, []);
+
+  useLayoutEffect(() => {
+    if (view !== 'hud') return;
+
+    const measure = () => {
+      const vw = Math.max(1, window.innerWidth);
+      const vh = Math.max(1, window.innerHeight);
+      const root = desktopRef.current;
+
+      const nextAvoid: ScreenRectPx[] = [];
+      const addRect = (el: Element | null) => {
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        if (r.width > 1 && r.height > 1) {
+          nextAvoid.push({ x: r.left, y: r.top, w: r.width, h: r.height });
+        }
+      };
+      addRect(document.querySelector('.preview-switcher'));
+      addRect(document.querySelector('.v4-preview-hud-dock .hud-shell'));
+      if (root) {
+        root.querySelectorAll('.v-card').forEach((card) => addRect(card));
+      }
+      setAvoidRects(nextAvoid);
+
+      const base = PREVIEW_ANNOTATIONS[scenario.id] ?? [];
+      const targetEl = root?.querySelector<HTMLElement>(`[data-annot-target="${scenario.id}"]`);
+      if (targetEl) {
+        const tr = targetEl.getBoundingClientRect();
+        if (tr.width > 1 && tr.height > 1) {
+          const pad = 3;
+          const bx = Math.max(0, Math.min(995, ((tr.left - pad) / vw) * 1000));
+          const by = Math.max(0, Math.min(995, ((tr.top - pad) / vh) * 1000));
+          const bw = Math.max(10, Math.min(1000 - bx, ((tr.width + pad * 2) / vw) * 1000));
+          const bh = Math.max(10, Math.min(1000 - by, ((tr.height + pad * 2) / vh) * 1000));
+          setLiveAnnotations(
+            base.map((it) => {
+              if (it.kind === 'callout') {
+                return {
+                  ...it,
+                  x: bx + bw * 0.5,
+                  y: by + bh * 0.5,
+                  target_box: [bx, by, bw, bh],
+                };
+              }
+              if (it.kind === 'box') {
+                return { ...it, x: bx, y: by, w: bw, h: bh };
+              }
+              return it;
+            })
+          );
+          return;
+        }
+      }
+      setLiveAnnotations(base);
+    };
+
+    measure();
+    const raf1 = window.requestAnimationFrame(() => {
+      measure();
+    });
+    const raf2 = window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(measure);
+    });
+    window.addEventListener('resize', measure, { passive: true });
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure);
+      const hudEl = document.querySelector('.v4-preview-hud-dock .hud-shell');
+      if (hudEl) ro.observe(hudEl);
+      desktopRef.current?.querySelectorAll('.v-card').forEach((card) => ro?.observe(card));
+    }
+
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+      window.removeEventListener('resize', measure);
+      ro?.disconnect();
+    };
+  }, [view, scenario.id, hudMode, selection, batchId]);
 
   const selectScenario = (sc: DemoScenario) => {
     setScenario(sc);
@@ -177,9 +264,9 @@ function BrowserPreviewShowcase() {
 
   return (
     <div className="v4-preview-stage">
-      {/* Compact top mode switcher for previewing all Koko v2.4 native surfaces */}
-      <nav className="preview-switcher v4-switcher" aria-label="Koko v2.4 Preview">
-        <span className="ps-brand">koko v2.4 · native</span>
+      {/* Compact top mode switcher for previewing all Koko v2.5 native surfaces */}
+      <nav className="preview-switcher v4-switcher" aria-label="Koko v2.5 Preview">
+        <span className="ps-brand">koko v2.5 · native</span>
         <div className="ps-tabs">
           <button
             type="button"
@@ -261,7 +348,7 @@ function BrowserPreviewShowcase() {
           </div>
         </div>
       ) : (
-        <div className="v4-hud-desktop">
+        <div className="v4-hud-desktop" ref={desktopRef}>
           {/* Simulated open Windows application behind independent floating card windows */}
           <div className={`mock-win ${scenario.id === 'code' ? 'is-code' : ''}`}>
             <div className="mock-win-bar">
@@ -283,7 +370,7 @@ function BrowserPreviewShowcase() {
                   </p>
                   <div className="mw-table">
                     <div><span>Monthly Starter</span><b>$12 / mo</b></div>
-                    <div><span>Auto-Renew Standard</span><b>$29 / mo</b></div>
+                    <div><span>Auto-Renew Standard</span><b data-annot-target="contract">$29 / mo</b></div>
                     <div><span>Cancellation Notice</span><b>30 days prior</b></div>
                   </div>
                 </>
@@ -292,13 +379,13 @@ function BrowserPreviewShowcase() {
                 <>
                   <small>SRC / API / SYNC.TS · LINE 42</small>
                   <h3>syncWorkspaceFiles()</h3>
-                  <pre className="mw-code">{`40  export async function syncAll(items: File[]) {
-41    const results = [];
-42    for (const file of items) {
-43      results.push(await uploadOne(file));
-44    }
-45    return results;
-46  }`}</pre>
+                  <pre className="mw-code">
+                    {`40  export async function syncAll(items: File[]) {\n41    const results = [];\n`}
+                    <span data-annot-target="code" style={{ display: 'inline-block' }}>
+                      {`42    for (const file of items) {\n43      results.push(await uploadOne(file));\n44    }`}
+                    </span>
+                    {`\n45    return results;\n46  }`}
+                  </pre>
                   <p className="mw-err">⚠ Latency spike: 2,410 ms for 20 sequential uploads</p>
                 </>
               )}
@@ -308,7 +395,7 @@ function BrowserPreviewShowcase() {
                   <h3>Compound Deposit Plan</h3>
                   <div className="mw-table">
                     <div><span>Monthly Deposit (m)</span><b>$150</b></div>
-                    <div><span>Expected Annual Return (r)</span><b>8.0%</b></div>
+                    <div><span>Expected Annual Return (r)</span><b data-annot-target="budget">8.0%</b></div>
                     <div><span>Horizon (y)</span><b>5 years</b></div>
                     <div><span>Total Contributed</span><b>$9,000</b></div>
                   </div>
@@ -318,20 +405,19 @@ function BrowserPreviewShowcase() {
                 <>
                   <small>ANTIGRAVITY · STDIO MCP SESSION</small>
                   <h3>Live Desktop Control via Koko</h3>
-                  <pre className="mw-code">{`> koko_screen_context({ include_image: false })
-  { active: "Q3_Savings_Model.xlsx", tokens: 42 }
-
-> koko_annotate({ items: [{ kind: "arrow", x: 120, y: 410 }] })
-  { ok: true, drawn: 2 }
-
-> koko_show_visual({ topic: "MCP Bridge Connected", cards: [...] })
-  { ok: true, cards: 2 }`}</pre>
+                  <pre className="mw-code">
+                    {`> koko_screen_context({ include_image: false })\n  { active: "Q3_Savings_Model.xlsx", tokens: 42 }\n\n`}
+                    <span data-annot-target="mcp" style={{ display: 'inline-block' }}>
+                      {`> koko_annotate({ items: [{ kind: "arrow", x: 120, y: 410 }] })\n  { ok: true, drawn: 2 }`}
+                    </span>
+                    {`\n\n> koko_show_visual({ topic: "MCP Bridge Connected", cards: [...] })\n  { ok: true, cards: 2 }`}
+                  </pre>
                 </>
               )}
             </div>
           </div>
 
-          <ScreenAnnotations items={PREVIEW_ANNOTATIONS[scenario.id] ?? []} batchId={batchId} />
+          <ScreenAnnotations items={liveAnnotations} batchId={batchId} avoidRects={avoidRects} />
 
           <VisualStage
             deck={{ ...scenario.deck, anchorRect: { x: 42, y: 74, w: 520, h: 375 } }}

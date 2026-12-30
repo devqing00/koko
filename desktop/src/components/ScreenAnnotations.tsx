@@ -9,14 +9,36 @@ export interface ScreenAnnotation {
   r?: number; // 0..500 normalized radius
   w?: number; // 0..1000 normalized width
   h?: number; // 0..1000 normalized height
+  target_box?: [number, number, number, number]; // [x, y, w, h] 0..1000
+  box_2d?: [number, number, number, number]; // [ymin, xmin, ymax, xmax] 0..1000
+  from_x?: number;
+  from_y?: number;
   title?: string;
   label?: string;
   color?: string;
 }
 
+export interface ScreenRectPx {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 interface ScreenAnnotationsProps {
   items: ScreenAnnotation[];
   batchId: number;
+  avoidRects?: ScreenRectPx[];
+  avoidBoxesNorm?: [number, number, number, number][];
+}
+
+interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  cx: number;
+  cy: number;
 }
 
 const DEFAULT_COLOR = '#FF4D1C';
@@ -25,22 +47,342 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
+function makeRect(x: number, y: number, w: number, h: number): Rect {
+  return { x, y, w, h, cx: x + w * 0.5, cy: y + h * 0.5 };
+}
+
+function overlapArea(a: Rect, b: Rect, pad = 0): number {
+  const xOverlap = Math.max(0, Math.min(a.x + a.w + pad, b.x + b.w) - Math.max(a.x - pad, b.x));
+  const yOverlap = Math.max(0, Math.min(a.y + a.h + pad, b.y + b.h) - Math.max(a.y - pad, b.y));
+  return xOverlap * yOverlap;
+}
+
 function estimatePlaqueDims(text: string, title?: string): { w: number; h: number } {
-  const longest = Math.max(title?.length ?? 0, Math.min(text.length, 34));
-  const w = clamp(longest * 7.2 + 30, 152, 268);
-  const charsPerLine = Math.max(18, Math.floor((w - 26) / 6.7));
+  const longest = Math.max(title?.length ?? 0, Math.min(text.length, 32));
+  const w = clamp(longest * 7.0 + 26, 152, 252);
+  const charsPerLine = Math.max(18, Math.floor((w - 24) / 6.6));
   const lines = Math.max(1, Math.ceil(text.length / charsPerLine));
-  const h = (title ? 20 : 0) + lines * 16 + 22;
-  return { w, h: clamp(h, 42, 136) };
+  const h = (title ? 19 : 0) + lines * 15.5 + 22;
+  return { w, h: clamp(h, 44, 132) };
+}
+
+function resolveTargetRect(
+  item: ScreenAnnotation,
+  px: (nx: number) => number,
+  py: (ny: number) => number,
+  useEndPoint = false
+): Rect {
+  if (item.target_box && item.target_box.length === 4) {
+    const [bx, by, bw, bh] = item.target_box;
+    const x = px(bx);
+    const y = py(by);
+    const w = Math.max(18, px(bx + bw) - x);
+    const h = Math.max(18, py(by + bh) - y);
+    return makeRect(x, y, w, h);
+  }
+  if (item.box_2d && item.box_2d.length === 4) {
+    const [ymin, xmin, ymax, xmax] = item.box_2d;
+    const x = px(xmin);
+    const y = py(ymin);
+    const w = Math.max(18, px(xmax) - x);
+    const h = Math.max(18, py(ymax) - y);
+    return makeRect(x, y, w, h);
+  }
+  const tx = px(useEndPoint ? item.x2 ?? item.x : item.x);
+  const ty = py(useEndPoint ? item.y2 ?? item.y : item.y);
+  return makeRect(tx - 15, ty - 15, 30, 30);
+}
+
+/** Exact ray-rectangle exit point inflated by `pad` px so arrows stop cleanly OUTSIDE the target edge. */
+function rayBoxExit(rect: Rect, towardX: number, towardY: number, pad: number): { x: number; y: number } {
+  const dx = towardX - rect.cx;
+  const dy = towardY - rect.cy;
+  const hw = rect.w * 0.5 + pad;
+  const hh = rect.h * 0.5 + pad;
+  if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) {
+    return { x: rect.cx + hw, y: rect.cy };
+  }
+  const sx = Math.abs(dx) > 0.001 ? hw / Math.abs(dx) : Number.POSITIVE_INFINITY;
+  const sy = Math.abs(dy) > 0.001 ? hh / Math.abs(dy) : Number.POSITIVE_INFINITY;
+  const t = Math.min(sx, sy);
+  return { x: rect.cx + dx * t, y: rect.cy + dy * t };
+}
+
+interface PlacedPlaque {
+  rect: Rect;
+  anchorSide: 'left' | 'right' | 'top' | 'bottom';
+}
+
+function chooseAnchorSide(rect: Rect, target: Rect): PlacedPlaque['anchorSide'] {
+  if (rect.x >= target.x + target.w - 4) return 'left';
+  if (rect.x + rect.w <= target.x + 4) return 'right';
+  if (rect.y + rect.h <= target.y + 4) return 'bottom';
+  return 'top';
 }
 
 /**
- * Click-through full-screen vector spatial annotation layer.
- * Draws crisp vermilion curved SVG arrows, callout plaques with glowing target rings,
- * floating on-screen explanation text, optical rings, highlight boxes, and numbered pins
- * directly over any open Windows app using normalized 0..1000 coordinates.
+ * Obstacle-aware plaque layout solver: tries dual standoffs (54px & 84px) in 8 directions around
+ * the target, obstacle-edge pockets (left/above/right of cards, HUD, prior plaques), and open
+ * corridor fallbacks so callout plaques NEVER collide with active cards, HUD, or target reticles.
  */
-export function ScreenAnnotations({ items, batchId }: ScreenAnnotationsProps) {
+function placePlaque(
+  target: Rect,
+  pw: number,
+  ph: number,
+  vp: { w: number; h: number },
+  obstacles: Rect[]
+): PlacedPlaque {
+  const margin = 16;
+  const maxX = Math.max(margin, vp.w - pw - margin);
+  const maxY = Math.max(margin, vp.h - ph - 18);
+  const candidates: { x: number; y: number }[] = [];
+
+  for (const gap of [54, 84]) {
+    candidates.push(
+      { x: target.x + target.w + gap, y: target.cy - ph * 0.5 },
+      { x: target.x - gap - pw, y: target.cy - ph * 0.5 },
+      { x: target.cx - pw * 0.5, y: target.y - gap - ph },
+      { x: target.cx - pw * 0.5, y: target.y + target.h + gap },
+      { x: target.x + target.w + gap * 0.85, y: target.y - gap * 0.85 - ph },
+      { x: target.x - gap * 0.85 - pw, y: target.y - gap * 0.85 - ph },
+      { x: target.x + target.w + gap * 0.85, y: target.y + target.h + gap * 0.8 },
+      { x: target.x - gap * 0.85 - pw, y: target.y + target.h + gap * 0.8 }
+    );
+  }
+
+  for (const obs of obstacles) {
+    candidates.push(
+      { x: obs.x - pw - 16, y: target.cy - ph * 0.5 },
+      { x: obs.x - pw - 16, y: obs.y },
+      { x: target.x + target.w + 48, y: obs.y - ph - 16 },
+      { x: obs.cx - pw * 0.5, y: obs.y - ph - 16 },
+      { x: obs.x + obs.w + 16, y: target.cy - ph * 0.5 }
+    );
+  }
+
+  for (const gx of [42, 372, 584]) {
+    for (const gy of [68, 148, 228, 392, 476]) {
+      candidates.push({ x: gx, y: gy });
+    }
+  }
+
+  let best: Rect | null = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (const raw of candidates) {
+    const cx = clamp(raw.x, margin, maxX);
+    const cy = clamp(raw.y, margin, maxY);
+    const r = makeRect(cx, cy, pw, ph);
+
+    let score = Math.hypot(r.cx - target.cx, r.cy - target.cy) * 1.15;
+    score += (Math.abs(r.x - raw.x) + Math.abs(r.y - raw.y)) * 8;
+
+    const targetOv = overlapArea(r, target, 14);
+    if (targetOv > 0) {
+      score += 300_000 + targetOv * 60;
+    }
+
+    for (const obs of obstacles) {
+      const ov = overlapArea(r, obs, 8);
+      if (ov > 0) {
+        score += 160_000 + ov * 30;
+      }
+    }
+
+    if (score < bestScore) {
+      bestScore = score;
+      best = r;
+    }
+  }
+
+  const chosen = best ?? makeRect(clamp(target.cx - pw * 0.5, margin, maxX), margin, pw, ph);
+  return {
+    rect: chosen,
+    anchorSide: chooseAnchorSide(chosen, target),
+  };
+}
+
+/** Obstacle-aware floating text note placement so notes slide cleanly away from wrapped cards, HUD, and plaques. */
+function placeTextNote(
+  wantX: number,
+  wantY: number,
+  pw: number,
+  ph: number,
+  vp: { w: number; h: number },
+  obstacles: Rect[]
+): Rect {
+  const margin = 16;
+  const maxX = Math.max(margin, vp.w - pw - margin);
+  const maxY = Math.max(margin, vp.h - ph - 18);
+  const candidates: { x: number; y: number }[] = [{ x: wantX, y: wantY }];
+
+  for (const obs of obstacles) {
+    candidates.push(
+      { x: obs.x + obs.w + 16, y: wantY },
+      { x: wantX, y: obs.y - ph - 14 },
+      { x: obs.x - pw - 16, y: wantY },
+      { x: obs.x - pw - 16, y: obs.y - ph - 14 }
+    );
+  }
+
+  for (const gx of [42, 372, 584]) {
+    for (const gy of [68, 148, 392, 476]) {
+      candidates.push({ x: gx, y: gy });
+    }
+  }
+
+  let best: Rect | null = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (const raw of candidates) {
+    const cx = clamp(raw.x, margin, maxX);
+    const cy = clamp(raw.y, margin, maxY);
+    const r = makeRect(cx, cy, pw, ph);
+
+    let score = Math.hypot(cx - wantX, cy - wantY) * 1.1;
+    score += (Math.abs(cx - raw.x) + Math.abs(cy - raw.y)) * 6;
+    for (const obs of obstacles) {
+      const ov = overlapArea(r, obs, 8);
+      if (ov > 0) {
+        score += 180_000 + ov * 40;
+      }
+    }
+
+    if (score < bestScore) {
+      bestScore = score;
+      best = r;
+    }
+  }
+
+  return best ?? makeRect(clamp(wantX, margin, maxX), clamp(wantY, margin, maxY), pw, ph);
+}
+
+function plaqueStartAnchor(placed: PlacedPlaque, target: Rect): { x: number; y: number; nx: number; ny: number } {
+  const { rect, anchorSide } = placed;
+  if (anchorSide === 'left') {
+    const y = clamp(target.cy, rect.y + 14, rect.y + rect.h - 14);
+    return { x: rect.x, y, nx: -1, ny: 0 };
+  }
+  if (anchorSide === 'right') {
+    const y = clamp(target.cy, rect.y + 14, rect.y + rect.h - 14);
+    return { x: rect.x + rect.w, y, nx: 1, ny: 0 };
+  }
+  if (anchorSide === 'top') {
+    const x = clamp(target.cx, rect.x + 18, rect.x + rect.w - 18);
+    return { x, y: rect.y, nx: 0, ny: -1 };
+  }
+  const x = clamp(target.cx, rect.x + 18, rect.x + rect.w - 18);
+  return { x, y: rect.y + rect.h, nx: 0, ny: 1 };
+}
+
+/** Builds a smooth cubic Bezier curve plus exact tangent-aligned arrowhead angle (zero `<marker>` distortion). */
+function buildArrowGeometry(
+  sx: number,
+  sy: number,
+  tipX: number,
+  tipY: number,
+  startNx: number,
+  startNy: number,
+  approachCenterX?: number,
+  approachCenterY?: number
+): { pathD: string; angleDeg: number; tipX: number; tipY: number } {
+  const dx = tipX - sx;
+  const dy = tipY - sy;
+  const dist = Math.hypot(dx, dy) || 1;
+  const t1 = clamp(dist * 0.36, 24, 88);
+  const cp1x = sx + startNx * t1;
+  const cp1y = sy + startNy * t1;
+
+  // Approach control point aligns smoothly toward the target center (dead-on perpendicular feel)
+  let ax = dx / dist;
+  let ay = dy / dist;
+  if (approachCenterX !== undefined && approachCenterY !== undefined) {
+    const adx = approachCenterX - tipX;
+    const ady = approachCenterY - tipY;
+    const alen = Math.hypot(adx, ady);
+    if (alen > 0.5) {
+      ax = adx / alen;
+      ay = ady / alen;
+    }
+  }
+  const t2 = clamp(dist * 0.34, 22, 82);
+  const cp2x = tipX - ax * t2;
+  const cp2y = tipY - ay * t2;
+
+  const tanX = tipX - cp2x;
+  const tanY = tipY - cp2y;
+  const tanLen = Math.hypot(tanX, tanY) || 1;
+  const ux = tanX / tanLen;
+  const uy = tanY / tanLen;
+  const angleDeg = (Math.atan2(uy, ux) * 180) / Math.PI;
+
+  // Pull stroke endpoint slightly inside the custom arrowhead so rounded caps never poke past the sharp point
+  const strokeEndX = tipX - ux * 5.2;
+  const strokeEndY = tipY - uy * 5.2;
+  const pathD = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${strokeEndX.toFixed(1)} ${strokeEndY.toFixed(1)}`;
+
+  return { pathD, angleDeg, tipX, tipY };
+}
+
+function FramingReticle({ rect, col }: { rect: Rect; col: string }) {
+  const pad = 4;
+  const x = rect.x - pad;
+  const y = rect.y - pad;
+  const w = rect.w + pad * 2;
+  const h = rect.h + pad * 2;
+  const len = clamp(Math.min(w, h) * 0.28, 7, 16);
+  const corners = [
+    `M ${x} ${y + len} L ${x} ${y} L ${x + len} ${y}`,
+    `M ${x + w - len} ${y} L ${x + w} ${y} L ${x + w} ${y + len}`,
+    `M ${x + w} ${y + h - len} L ${x + w} ${y + h} L ${x + w - len} ${y + h}`,
+    `M ${x + len} ${y + h} L ${x} ${y + h} L ${x} ${y + h - len}`,
+  ].join(' ');
+
+  return (
+    <g className="annot-reticle" aria-hidden="true">
+      <rect
+        x={x}
+        y={y}
+        width={w}
+        height={h}
+        rx="7"
+        fill="none"
+        stroke={col}
+        strokeWidth="1"
+        strokeDasharray="3 3"
+        opacity="0.34"
+      />
+      <path d={corners} fill="none" stroke="rgba(17,16,14,0.52)" strokeWidth="4.4" strokeLinecap="round" strokeLinejoin="round" />
+      <path d={corners} fill="none" stroke={col} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+    </g>
+  );
+}
+
+function ArrowHead({ x, y, angleDeg, col }: { x: number; y: number; angleDeg: number; col: string }) {
+  return (
+    <path
+      className="annot-arrowhead"
+      d="M 0 0 L -11.5 -4.4 L -8.8 0 L -11.5 4.4 Z"
+      transform={`translate(${x.toFixed(1)}, ${y.toFixed(1)}) rotate(${angleDeg.toFixed(1)})`}
+      fill={col}
+      stroke="rgba(17,16,14,0.38)"
+      strokeWidth="0.6"
+      strokeLinejoin="round"
+    />
+  );
+}
+
+/**
+ * Click-through full-screen vector spatial annotation layer (v2.5 Precision Engine).
+ * Uses exact ray-box standoff, obstacle-aware collision-free plaque/note layout, tangent-aligned
+ * custom SVG arrowheads (zero `<marker>` skew), and 4-corner framing reticles.
+ */
+export function ScreenAnnotations({
+  items,
+  batchId,
+  avoidRects,
+  avoidBoxesNorm,
+}: ScreenAnnotationsProps) {
   const [vp, setVp] = useState(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 1280,
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
@@ -57,6 +399,31 @@ export function ScreenAnnotations({ items, batchId }: ScreenAnnotationsProps) {
   const px = (nx: number) => (clamp(nx, 0, 1000) / 1000) * vp.w;
   const py = (ny: number) => (clamp(ny, 0, 1000) / 1000) * vp.h;
   const minDim = Math.min(vp.w, vp.h);
+
+  const baseObstacles: Rect[] = [];
+  if (avoidRects?.length) {
+    for (const r of avoidRects) {
+      if (r.w > 0 && r.h > 0) baseObstacles.push(makeRect(r.x, r.y, r.w, r.h));
+    }
+  }
+  if (avoidBoxesNorm?.length) {
+    for (const [bx, by, bw, bh] of avoidBoxesNorm) {
+      if (bw > 0 && bh > 0) {
+        const x = px(bx);
+        const y = py(by);
+        baseObstacles.push(makeRect(x, y, px(bx + bw) - x, py(by + bh) - y));
+      }
+    }
+  }
+  if (!baseObstacles.length) {
+    baseObstacles.push(makeRect(vp.w * 0.5 - 250, vp.h - 116, 500, 116));
+  }
+
+  // Reserve all target rects alongside live card/HUD obstacles first
+  const targetRects: (Rect | null)[] = items.map((it) =>
+    it.kind === 'text' ? null : resolveTargetRect(it, px, py, it.kind === 'arrow')
+  );
+  const placedRects: Rect[] = [];
 
   const renderPill = (
     x: number,
@@ -103,71 +470,67 @@ export function ScreenAnnotations({ items, batchId }: ScreenAnnotationsProps) {
       viewBox={`0 0 ${vp.w} ${vp.h}`}
       aria-hidden="true"
     >
-      <defs>
-        <marker
-          id={`koko-arrow-${batchId}`}
-          viewBox="0 0 12 12"
-          refX="9.5"
-          refY="6"
-          markerWidth="8.5"
-          markerHeight="8.5"
-          orient="auto-start-reverse"
-        >
-          <path d="M 1.5 1.5 L 10.5 6 L 1.5 10.5 z" fill={DEFAULT_COLOR} />
-        </marker>
-      </defs>
-
       {items.map((item, idx) => {
         const col = item.color || DEFAULT_COLOR;
         const x1 = px(item.x);
         const y1 = py(item.y);
-        const delayStyle = { animationDelay: `${idx * 75}ms` };
+        const delayStyle = { animationDelay: `${idx * 70}ms` };
 
         if (item.kind === 'callout') {
+          const target = targetRects[idx] ?? resolveTargetRect(item, px, py, false);
           const body = (item.label || item.title || '').slice(0, 200);
           const { w: pw, h: ph } = estimatePlaqueDims(body, item.title);
-          const placeRight = x1 < vp.w * 0.56;
-          const boxX = clamp(
-            placeRight ? x1 + 66 : x1 - pw - 66,
-            16,
-            Math.max(16, vp.w - pw - 16)
-          );
-          const placeBelow = y1 < 118;
-          const boxY = clamp(
-            placeBelow ? y1 + 48 : y1 - ph * 0.5 - 24,
-            18,
-            Math.max(18, vp.h - ph - 108)
-          );
+          const obstacles: Rect[] = [
+            ...baseObstacles,
+            ...placedRects,
+            ...targetRects.filter((r, rIdx): r is Rect => Boolean(r) && rIdx !== idx),
+          ];
+          const placed = placePlaque(target, pw, ph, vp, obstacles);
+          placedRects.push(placed.rect);
 
-          const startX = placeRight ? boxX : boxX + pw;
-          const startY = boxY + ph * 0.5;
-          // Target tip stopped cleanly at the edge of the target ring
-          const dx = x1 - startX;
-          const dy = y1 - startY;
-          const dist = Math.hypot(dx, dy) || 1;
-          const tipX = x1 - (dx / dist) * 16;
-          const tipY = y1 - (dy / dist) * 16;
-          const bend = Math.min(34, dist * 0.22);
-          const cx = (startX + tipX) * 0.5 - (dy / dist) * (placeRight ? bend : -bend);
-          const cy = (startY + tipY) * 0.5 + (dx / dist) * (placeRight ? bend : -bend);
-          const pathD = `M ${startX.toFixed(1)} ${startY.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${tipX.toFixed(1)} ${tipY.toFixed(1)}`;
+          const start = plaqueStartAnchor(placed, target);
+          const tip = rayBoxExit(target, start.x, start.y, 6);
+          const geom = buildArrowGeometry(
+            start.x,
+            start.y,
+            tip.x,
+            tip.y,
+            start.nx,
+            start.ny,
+            target.cx,
+            target.cy
+          );
 
           return (
             <g key={idx} className="annot-group" style={delayStyle}>
-              <circle cx={x1} cy={y1} r="17" fill="rgba(255, 77, 28, 0.14)" stroke={col} strokeWidth="1.2" strokeDasharray="3 3" />
-              <circle cx={x1} cy={y1} r="9" fill="rgba(255, 77, 28, 0.12)" stroke={col} strokeWidth="2.4" />
-              <circle cx={x1} cy={y1} r="3" fill={col} />
-              <path d={pathD} fill="none" stroke="#11100E" strokeWidth="5" strokeLinecap="round" opacity="0.22" />
+              <FramingReticle rect={target} col={col} />
               <path
-                d={pathD}
+                d={geom.pathD}
+                fill="none"
+                stroke="#11100E"
+                strokeWidth="5.2"
+                strokeLinecap="round"
+                opacity="0.28"
+              />
+              <path
+                d={geom.pathD}
                 className="annot-stroke"
+                pathLength={100}
                 fill="none"
                 stroke={col}
                 strokeWidth="2.6"
                 strokeLinecap="round"
-                markerEnd={`url(#koko-arrow-${batchId})`}
+                style={delayStyle}
               />
-              <foreignObject x={boxX} y={boxY} width={pw} height={ph} style={{ overflow: 'visible' }}>
+              <ArrowHead x={geom.tipX} y={geom.tipY} angleDeg={geom.angleDeg} col={col} />
+              <circle cx={start.x} cy={start.y} r="3.2" fill={col} stroke="#11100E" strokeWidth="1.4" />
+              <foreignObject
+                x={placed.rect.x}
+                y={placed.rect.y}
+                width={placed.rect.w}
+                height={placed.rect.h}
+                style={{ overflow: 'visible' }}
+              >
                 <div className="annot-plaque" style={{ borderColor: col }}>
                   {item.title && <div className="annot-plaque-title">{item.title}</div>}
                   <div className="annot-plaque-body">{body}</div>
@@ -180,11 +543,16 @@ export function ScreenAnnotations({ items, batchId }: ScreenAnnotationsProps) {
         if (item.kind === 'text') {
           const body = (item.label || item.title || '').slice(0, 220);
           const { w: pw, h: ph } = estimatePlaqueDims(body, item.title);
-          const boxX = clamp(x1 - pw * 0.15, 16, Math.max(16, vp.w - pw - 16));
-          const boxY = clamp(y1 - 12, 18, Math.max(18, vp.h - ph - 108));
+          const obstacles: Rect[] = [
+            ...baseObstacles,
+            ...placedRects,
+            ...targetRects.filter((r): r is Rect => Boolean(r)),
+          ];
+          const chosen = placeTextNote(x1 - pw * 0.15, y1 - 12, pw, ph, vp, obstacles);
+          placedRects.push(chosen);
           return (
             <g key={idx} className="annot-group" style={delayStyle}>
-              <foreignObject x={boxX} y={boxY} width={pw} height={ph} style={{ overflow: 'visible' }}>
+              <foreignObject x={chosen.x} y={chosen.y} width={chosen.w} height={chosen.h} style={{ overflow: 'visible' }}>
                 <div className="annot-text-note">
                   {item.title && <div className="annot-plaque-title">{item.title}</div>}
                   <div className="annot-plaque-body">{body}</div>
@@ -195,32 +563,56 @@ export function ScreenAnnotations({ items, batchId }: ScreenAnnotationsProps) {
         }
 
         if (item.kind === 'arrow') {
-          const x2 = px(item.x2 ?? item.x + 80);
-          const y2 = py(item.y2 ?? item.y + 40);
-          const mx = (x1 + x2) * 0.5;
-          const my = (y1 + y2) * 0.5;
-          const dx = x2 - x1;
-          const dy = y2 - y1;
-          const len = Math.hypot(dx, dy) || 1;
-          const bend = Math.min(36, len * 0.18);
-          const cx = mx - (dy / len) * bend;
-          const cy = my + (dx / len) * bend;
-          const pathD = `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+          const tailX = item.from_x !== undefined ? px(item.from_x) : x1;
+          const tailY = item.from_y !== undefined ? py(item.from_y) : y1;
+          const hasExplicitBox = Boolean(item.target_box || item.box_2d);
+          const target = hasExplicitBox
+            ? resolveTargetRect(item, px, py, true)
+            : makeRect(px(item.x2 ?? item.x + 80) - 8, py(item.y2 ?? item.y + 40) - 8, 16, 16);
+          const tip = hasExplicitBox
+            ? rayBoxExit(target, tailX, tailY, 6)
+            : { x: px(item.x2 ?? item.x + 80), y: py(item.y2 ?? item.y + 40) };
+          const dx = tip.x - tailX;
+          const dy = tip.y - tailY;
+          const dist = Math.hypot(dx, dy) || 1;
+          const perpX = dx / dist - (dy / dist) * 0.24;
+          const perpY = dy / dist + (dx / dist) * 0.24;
+          const pLen = Math.hypot(perpX, perpY) || 1;
+          const geom = buildArrowGeometry(
+            tailX,
+            tailY,
+            tip.x,
+            tip.y,
+            perpX / pLen,
+            perpY / pLen,
+            target.cx,
+            target.cy
+          );
 
           return (
             <g key={idx} className="annot-group" style={delayStyle}>
-              <path d={pathD} fill="none" stroke="#11100E" strokeWidth="5.2" strokeLinecap="round" opacity="0.22" />
+              {hasExplicitBox && <FramingReticle rect={target} col={col} />}
               <path
-                d={pathD}
+                d={geom.pathD}
+                fill="none"
+                stroke="#11100E"
+                strokeWidth="5.2"
+                strokeLinecap="round"
+                opacity="0.26"
+              />
+              <path
+                d={geom.pathD}
                 className="annot-stroke"
+                pathLength={100}
                 fill="none"
                 stroke={col}
                 strokeWidth="2.8"
                 strokeLinecap="round"
-                markerEnd={`url(#koko-arrow-${batchId})`}
+                style={delayStyle}
               />
-              <circle cx={x1} cy={y1} r="4" fill={col} stroke="#F7F3EA" strokeWidth="1.8" />
-              {item.label && renderPill(x1, y1 - 30, item.label, col, 'dark')}
+              <ArrowHead x={geom.tipX} y={geom.tipY} angleDeg={geom.angleDeg} col={col} />
+              <circle cx={tailX} cy={tailY} r="4" fill={col} stroke="#F7F3EA" strokeWidth="1.8" />
+              {item.label && renderPill(tailX, tailY - 30, item.label, col, 'dark')}
             </g>
           );
         }
@@ -235,7 +627,8 @@ export function ScreenAnnotations({ items, batchId }: ScreenAnnotationsProps) {
                 cy={y1}
                 r={rad}
                 className="annot-stroke"
-                fill="rgba(255, 77, 28, 0.08)"
+                pathLength={100}
+                fill="rgba(255, 77, 28, 0.06)"
                 stroke={col}
                 strokeWidth="2.6"
               />
@@ -256,7 +649,8 @@ export function ScreenAnnotations({ items, batchId }: ScreenAnnotationsProps) {
                 height={bh}
                 rx="9"
                 className="annot-stroke"
-                fill="rgba(255, 77, 28, 0.08)"
+                pathLength={100}
+                fill="rgba(255, 77, 28, 0.06)"
                 stroke={col}
                 strokeWidth="2.4"
               />

@@ -160,6 +160,7 @@ export function HudWindow({
   const [menuOpen, setMenuOpen] = useState(false);
   const [expandedHeight, setExpandedHeight] = useState<number | null>(null);
   const [bounce, setBounce] = useState(0);
+  const [stealth, setStealth] = useState(false);
   const [phase, setPhase] = useState<'enter' | 'open' | 'exit'>(isTauri() ? 'enter' : 'open');
 
   const woken = useRef(false);
@@ -263,6 +264,14 @@ export function HudWindow({
     ro.observe(readerRef.current);
     return () => ro.disconnect();
   }, [hudMode, messages, isInterim, isPreview]);
+
+  // Keep native compact window tight (100px) so transparent room never steals clicks from bottom inputs (e.g., WhatsApp)
+  useEffect(() => {
+    if (isPreview || hudMode !== 'compact') return;
+    const wantCompactH =
+      menuOpen || Boolean(selectionText) || (typingMode && !draft.trim()) ? 164 : 100;
+    void ipcInvoke('set_hud_mode', { mode: 'compact', height: wantCompactH }).catch(() => {});
+  }, [isPreview, hudMode, menuOpen, selectionText, typingMode, draft]);
 
   // Smart auto-scroll for expanded full-response reader (pauses when user scrolls upward)
   useEffect(() => {
@@ -745,6 +754,18 @@ export function HudWindow({
       }
     }).then((u) => unlisteners.push(u));
 
+    void ipcListen<{ active?: boolean; mode?: HudMode }>('koko://stealth', (payload) => {
+      if (!alive) return;
+      const on = Boolean(payload.active);
+      setStealth(on);
+      if (on) {
+        setMenuOpen(false);
+      } else if (payload.mode) {
+        hudModeRef.current = payload.mode;
+        setHudMode(payload.mode);
+      }
+    }).then((u) => unlisteners.push(u));
+
     return () => {
       alive = false;
       unlisteners.forEach((fn) => fn());
@@ -977,6 +998,7 @@ export function HudWindow({
       className="hud-root"
       data-phase={phase}
       data-mode={hudMode}
+      data-stealth={stealth ? 'true' : 'false'}
       onAnimationEnd={() => phase === 'enter' && setPhase('open')}
     >
       {hudMode !== 'collapsed' && microDrawer}

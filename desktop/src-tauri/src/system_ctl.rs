@@ -23,26 +23,189 @@ pub enum InputAction {
     Scroll { dx: i32, dy: i32 },
 }
 
-pub fn screen_size() -> (i32, i32) {
+#[allow(dead_code)]
+static LAST_EXTERNAL_HWND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns `(left, top, width, height)` in physical pixels for the FULL active monitor
+/// containing the cursor (including taskbar) so capture, UIA, SendInput, and annotations align 1:1.
+pub fn active_monitor_rect() -> (i32, i32, i32, i32) {
     #[cfg(windows)]
     {
-        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-        unsafe { (GetSystemMetrics(SM_CXSCREEN).max(1), GetSystemMetrics(SM_CYSCREEN).max(1)) }
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let rc = mi.rcMonitor;
+                let w = (rc.right - rc.left).max(1);
+                let h = (rc.bottom - rc.top).max(1);
+                return (rc.left, rc.top, w, h);
+            }
+            (0, 0, GetSystemMetrics(SM_CXSCREEN).max(1), GetSystemMetrics(SM_CYSCREEN).max(1))
+        }
     }
     #[cfg(not(windows))]
     {
-        (1280, 800)
+        (0, 0, 1280, 800)
     }
 }
 
-/// Maps normalized [0..1000] coordinates from Gemini vision into exact physical display pixels.
+pub fn screen_size() -> (i32, i32) {
+    let (_, _, w, h) = active_monitor_rect();
+    (w, h)
+}
+
+/// Maps normalized [0..1000] coordinates from Gemini vision into exact physical display pixels
+/// on the active monitor.
 pub fn norm_to_screen(nx: f64, ny: f64) -> (i32, i32) {
-    let (sw, sh) = screen_size();
+    let (mx, my, sw, sh) = active_monitor_rect();
     let cx = nx.clamp(0.0, 1000.0) / 1000.0;
     let cy = ny.clamp(0.0, 1000.0) / 1000.0;
-    let px = (cx * ((sw - 1).max(1) as f64)).round() as i32;
-    let py = (cy * ((sh - 1).max(1) as f64)).round() as i32;
+    let px = mx + (cx * ((sw - 1).max(1) as f64)).round() as i32;
+    let py = my + (cy * ((sh - 1).max(1) as f64)).round() as i32;
     (px, py)
+}
+
+/// Returns the cursor's normalized (0..1000) position on the active monitor.
+pub fn cursor_norm() -> Option<[i32; 2]> {
+    let (cx, cy) = get_cursor_pos()?;
+    let (mx, my, sw, sh) = active_monitor_rect();
+    let nx = (((cx - mx) as f64 / ((sw - 1).max(1) as f64)) * 1000.0)
+        .round()
+        .clamp(0.0, 1000.0) as i32;
+    let ny = (((cy - my) as f64 / ((sh - 1).max(1) as f64)) * 1000.0)
+        .round()
+        .clamp(0.0, 1000.0) as i32;
+    Some([nx, ny])
+}
+
+/// True if `hwnd_val` belongs to Koko's own process (HUD, settings, cards, lasso/annotations).
+pub fn is_own_process_hwnd(hwnd_val: u64) -> bool {
+    if hwnd_val == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let hwnd = HWND(hwnd_val as *mut _);
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid != 0 && pid == GetCurrentProcessId()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Updates `LAST_EXTERNAL_HWND` and `state.last_external_hwnd` whenever a non-Koko app is foreground.
+pub fn update_last_external_window(state: &AppState) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible};
+        let fg = unsafe { GetForegroundWindow() };
+        let raw = fg.0 as u64;
+        if raw != 0 && !is_own_process_hwnd(raw) && unsafe { IsWindowVisible(fg).as_bool() } {
+            if let Some(info) = win_window_info(fg) {
+                if !info.title.is_empty() {
+                    LAST_EXTERNAL_HWND.store(raw, Ordering::Relaxed);
+                    state.last_external_hwnd.store(raw, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+    }
+}
+
+pub fn best_external_hwnd(state: Option<&AppState>) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, IsWindowVisible};
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_raw = fg.0 as u64;
+        if fg_raw != 0 && !is_own_process_hwnd(fg_raw) && unsafe { IsWindowVisible(fg).as_bool() } {
+            return Some(fg_raw);
+        }
+        let saved = state
+            .map(|s| s.last_external_hwnd.load(Ordering::Relaxed))
+            .filter(|&v| v != 0)
+            .unwrap_or_else(|| LAST_EXTERNAL_HWND.load(Ordering::Relaxed));
+        if saved != 0 && !is_own_process_hwnd(saved) {
+            let h = HWND(saved as *mut _);
+            if unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() } {
+                return Some(saved);
+            }
+        }
+        list_windows(1).into_iter().next().map(|w| w.hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        list_windows(1).into_iter().next().map(|w| w.hwnd)
+    }
+}
+
+pub fn restore_external_focus(state: &AppState) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0 as u64 != 0 && is_own_process_hwnd(fg.0 as u64) {
+            if let Some(ext) = best_external_hwnd(Some(state)) {
+                let _ = win_focus_window(ext);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+    }
+}
+
+/// Ref-counted RAII stealth guard that hides Koko's interactive overlay (keeping Live WebAudio active)
+/// and restores focus to the target external app before OS actions run, then smoothly returns Koko
+/// in Orb mode when the action batch finishes.
+pub struct ActionStealthGuard<'a> {
+    state: &'a AppState,
+}
+
+impl<'a> ActionStealthGuard<'a> {
+    pub fn enter(state: &'a AppState) -> Self {
+        let prev = state.stealth_depth.fetch_add(1, Ordering::SeqCst);
+        if prev == 0 {
+            state.trigger_window_action("enter_stealth", json!({}));
+            restore_external_focus(state);
+            #[cfg(windows)]
+            std::thread::sleep(std::time::Duration::from_millis(85));
+        }
+        Self { state }
+    }
+}
+
+impl Drop for ActionStealthGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.state.stealth_depth.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            self.state.trigger_window_action("exit_stealth", json!({}));
+        }
+    }
 }
 
 pub fn list_windows(limit: usize) -> Vec<WindowInfo> {
@@ -164,6 +327,126 @@ pub fn perform_input(action: &InputAction) -> Result<String, String> {
     #[cfg(not(windows))]
     {
         Ok(format!("simulated:{action:?}"))
+    }
+}
+
+/// Safe reliable text entry for chat apps (WhatsApp, Slack, Discord), browsers, and native inputs.
+/// - Single-line BMP strings <= 60 chars: chunked `KEYEVENTF_UNICODE` (zero clipboard touch).
+/// - Multi-line, emoji/surrogates, or long strings: clipboard-preserved `Ctrl+V` paste so newlines
+///   never accidentally submit half a message!
+pub fn smart_enter_text(text: &str) -> Result<String, String> {
+    if text.is_empty() {
+        return Ok("typed:0 chars".into());
+    }
+    let has_newline = text.contains('\n') || text.contains('\r');
+    let has_non_bmp = text.chars().any(|c| (c as u32) > 0xFFFF);
+    let char_count = text.chars().count();
+
+    if !has_newline && !has_non_bmp && char_count <= 60 {
+        let chars: Vec<char> = text.chars().collect();
+        for chunk in chars.chunks(24) {
+            let s: String = chunk.iter().collect();
+            perform_input(&InputAction::TypeText { text: s })?;
+            #[cfg(windows)]
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        return Ok(format!("typed:{char_count} chars"));
+    }
+
+    #[cfg(windows)]
+    {
+        let prev = clipboard_read(65_536).ok();
+        clipboard_write(text)?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        perform_input(&InputAction::Hotkey {
+            keys: vec!["ctrl".into(), "v".into()],
+        })?;
+        std::thread::sleep(std::time::Duration::from_millis(75));
+        if let Some(old) = prev {
+            let _ = clipboard_write(&old);
+        }
+        return Ok(format!("pasted:{char_count} chars"));
+    }
+    #[cfg(not(windows))]
+    {
+        perform_input(&InputAction::TypeText { text: text.to_string() })
+    }
+}
+
+/// Smooth multi-step mouse drag in physical coordinates (used by `drag_mouse` tool).
+pub fn drag_screen_px(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = (GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1).max(1) as f64;
+            let vh = (GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1).max(1) as f64;
+            let to_abs = |px: i32, py: i32| -> (i32, i32) {
+                (
+                    (((px - vx) as f64) * 65535.0 / vw).clamp(0.0, 65535.0) as i32,
+                    (((py - vy) as f64) * 65535.0 / vh).clamp(0.0, 65535.0) as i32,
+                )
+            };
+            let (ax1, ay1) = to_abs(x1, y1);
+            let mv0 = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: ax1,
+                        dy: ay1,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        ..Default::default()
+                    },
+                },
+            };
+            let down = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_LEFTDOWN, ..Default::default() },
+                },
+            };
+            SendInput(&[mv0, down], std::mem::size_of::<INPUT>() as i32);
+            for step in 1..=8 {
+                let t = step as f64 / 8.0;
+                let ix = (x1 as f64 + (x2 - x1) as f64 * t).round() as i32;
+                let iy = (y1 as f64 + (y2 - y1) as f64 * t).round() as i32;
+                let (ax, ay) = to_abs(ix, iy);
+                let mv = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: ax,
+                            dy: ay,
+                            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            ..Default::default()
+                        },
+                    },
+                };
+                SendInput(&[mv], std::mem::size_of::<INPUT>() as i32);
+                std::thread::sleep(std::time::Duration::from_millis(14));
+            }
+            let up = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_LEFTUP, ..Default::default() },
+                },
+            };
+            SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+        }
+        Ok(format!("dragged:({x1},{y1})->({x2},{y2})"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!("simulated_drag:({x1},{y1})->({x2},{y2})"))
     }
 }
 
@@ -496,39 +779,99 @@ pub fn normalize_annotations(items: Vec<Value>) -> Vec<Value> {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        // Snap to native UIA element when target is provided (or x/y omitted with label)
+        // Optional Gemini native `box_2d: [ymin, xmin, ymax, xmax]` (0..1000) -> exact center & target_box
+        let mut target_box: Option<[f64; 4]> = None;
+        if let Some(arr) = obj.get("box_2d").and_then(|v| v.as_array()) {
+            if arr.len() == 4 {
+                if let (Some(ymin), Some(xmin), Some(ymax), Some(xmax)) = (
+                    arr[0].as_f64(),
+                    arr[1].as_f64(),
+                    arr[2].as_f64(),
+                    arr[3].as_f64(),
+                ) {
+                    if xmax >= xmin && ymax >= ymin {
+                        let bx = xmin.clamp(0.0, 995.0);
+                        let by = ymin.clamp(0.0, 995.0);
+                        let bw = (xmax - xmin).clamp(12.0, 1000.0 - bx);
+                        let bh = (ymax - ymin).clamp(12.0, 1000.0 - by);
+                        x = Some(bx + bw * 0.5);
+                        y = Some(by + bh * 0.5);
+                        w = Some(bw);
+                        h = Some(bh);
+                        target_box = Some([bx, by, bw, bh]);
+                    }
+                }
+            }
+        }
+        // Optional explicit `target_box: [x, y, w, h]` (0..1000)
+        if target_box.is_none() {
+            if let Some(arr) = obj.get("target_box").and_then(|v| v.as_array()) {
+                if arr.len() == 4 {
+                    if let (Some(bx), Some(by), Some(bw), Some(bh)) = (
+                        arr[0].as_f64(),
+                        arr[1].as_f64(),
+                        arr[2].as_f64(),
+                        arr[3].as_f64(),
+                    ) {
+                        let cbx = bx.clamp(0.0, 995.0);
+                        let cby = by.clamp(0.0, 995.0);
+                        target_box = Some([
+                            cbx,
+                            cby,
+                            bw.clamp(12.0, 1000.0 - cbx),
+                            bh.clamp(12.0, 1000.0 - cby),
+                        ]);
+                    }
+                }
+            }
+        }
+
+        // Only snap via UIA (window + taskbar) when `target` is explicitly supplied
+        // OR when neither coordinates nor box_2d were provided (never clobber explicit coords with a label guess!).
         let snap_query = target_name.or_else(|| {
-            if x.is_none() || y.is_none() {
-                label.as_deref()
+            if (x.is_none() || y.is_none()) && target_box.is_none() {
+                title.as_deref().or(label.as_deref())
             } else {
                 None
             }
         });
         if let Some(q) = snap_query {
             if let Some(el) = crate::uia::find_element_for_annotation(q) {
+                let bx = el.box_norm[0] as f64;
+                let by = el.box_norm[1] as f64;
+                let bw = el.box_norm[2] as f64;
+                let bh = el.box_norm[3] as f64;
                 if kind == "box" {
-                    x = Some(el.box_norm[0] as f64);
-                    y = Some(el.box_norm[1] as f64);
-                    w = Some(el.box_norm[2] as f64);
-                    h = Some(el.box_norm[3] as f64);
+                    x = Some(bx);
+                    y = Some(by);
+                    w = Some(bw);
+                    h = Some(bh);
                 } else {
                     x = Some(el.nx as f64);
                     y = Some(el.ny as f64);
                 }
+                target_box = Some([bx, by, bw, bh]);
             }
         }
 
-        let mut tx = x.unwrap_or(500.0).clamp(15.0, 985.0);
-        let mut ty = y.unwrap_or(450.0).clamp(20.0, 960.0);
+        let mut tx = x.unwrap_or(500.0).clamp(6.0, 994.0);
+        let mut ty = y.unwrap_or(450.0).clamp(6.0, 994.0);
+        let from_x = obj.get("from_x").and_then(|v| v.as_f64()).map(|v| v.clamp(10.0, 990.0));
+        let from_y = obj.get("from_y").and_then(|v| v.as_f64()).map(|v| v.clamp(10.0, 990.0));
 
-        // If `arrow` omits x2/y2, treat (x, y) as the target TIP and auto-place a clear tail!
+        // If `arrow` omits x2/y2 (and from_x/from_y), treat (x, y) as the target TIP and auto-place a clear tail!
         if kind == "arrow" && (x2.is_none() || y2.is_none()) {
             let tip_x = tx;
             let tip_y = ty;
-            let tail_dx = if tip_x > 560.0 { -130.0 } else { 130.0 };
-            let tail_dy = if tip_y < 240.0 { 95.0 } else { -85.0 };
-            tx = (tip_x + tail_dx).clamp(30.0, 970.0);
-            ty = (tip_y + tail_dy).clamp(30.0, 820.0);
+            if let (Some(fx), Some(fy)) = (from_x, from_y) {
+                tx = fx;
+                ty = fy;
+            } else {
+                let tail_dx = if tip_x > 560.0 { -130.0 } else { 130.0 };
+                let tail_dy = if tip_y < 240.0 { 95.0 } else { -85.0 };
+                tx = (tip_x + tail_dx).clamp(30.0, 970.0);
+                ty = (tip_y + tail_dy).clamp(30.0, 860.0);
+            }
             x2 = Some(tip_x);
             y2 = Some(tip_y);
         }
@@ -538,20 +881,29 @@ pub fn normalize_annotations(items: Vec<Value>) -> Vec<Value> {
             "x": tx,
             "y": ty,
         });
+        if let Some(tb) = target_box {
+            item["target_box"] = json!(tb);
+        }
+        if let Some(fx) = from_x {
+            item["from_x"] = json!(fx);
+        }
+        if let Some(fy) = from_y {
+            item["from_y"] = json!(fy);
+        }
         if let Some(v) = x2 {
-            item["x2"] = json!(v.clamp(10.0, 990.0));
+            item["x2"] = json!(v.clamp(6.0, 994.0));
         }
         if let Some(v) = y2 {
-            item["y2"] = json!(v.clamp(10.0, 980.0));
+            item["y2"] = json!(v.clamp(6.0, 994.0));
         }
         if let Some(v) = w {
-            item["w"] = json!(v.clamp(20.0, 960.0));
+            item["w"] = json!(v.clamp(12.0, 980.0));
         }
         if let Some(v) = h {
-            item["h"] = json!(v.clamp(16.0, 900.0));
+            item["h"] = json!(v.clamp(12.0, 940.0));
         }
         if let Some(r) = obj.get("r").and_then(|v| v.as_f64()) {
-            item["r"] = json!(r.clamp(14.0, 350.0));
+            item["r"] = json!(r.clamp(12.0, 350.0));
         }
         if let Some(t) = title {
             item["title"] = json!(t);
@@ -571,22 +923,31 @@ fn pause_clickthrough(state: &AppState, ms: u64) {
         .store(now_epoch_ms().saturating_add(ms), Ordering::SeqCst);
 }
 
-fn attach_post_action(mut res: Value) -> (Value, Option<String>) {
+fn attach_post_action(mut res: Value, wait_ms: u64) -> (Value, Option<String>) {
     #[cfg(windows)]
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+    #[cfg(not(windows))]
+    let _ = wait_ms;
 
-    let active = active_window().map(|w| w.title).unwrap_or_default();
-    let ui_elements = crate::uia::snapshot_window_elements(None, 24);
+    let active_win = active_window();
+    let active_title = active_win.as_ref().map(|w| w.title.clone()).unwrap_or_default();
+    let ui_elements = crate::uia::snapshot_window_elements(active_win.as_ref().map(|w| w.hwnd), 48);
+    let taskbar_elements = crate::uia::snapshot_taskbar_elements(16);
+    let c_norm = cursor_norm();
+    let under_cursor = crate::uia::element_under_cursor();
     if let Some(obj) = res.as_object_mut() {
         obj.insert(
             "post_action".into(),
             json!({
-                "active_window": active,
+                "active_window": active_title,
+                "cursor_norm": c_norm,
+                "under_cursor": under_cursor,
                 "ui_elements": ui_elements,
+                "taskbar_elements": taskbar_elements,
             }),
         );
     }
-    let jpg = capture::capture_screen_compact(None, 1024, 72)
+    let jpg = capture::capture_screen_compact(None, 1024, 74)
         .ok()
         .map(|enc| enc.base64_jpeg);
     (res, jpg)
@@ -604,22 +965,28 @@ pub fn execute_agent_tool(
         "inspect_screen" => {
             let (sw, sh) = screen_size();
             let active = active_window();
-            let open_wins: Vec<String> = list_windows(8)
+            let open_wins: Vec<String> = list_windows(10)
                 .into_iter()
                 .map(|w| memory::truncate_chars(&w.title, 60))
                 .collect();
-            let ui_elements = crate::uia::snapshot_window_elements(active.as_ref().map(|w| w.hwnd), 36);
-            match capture::capture_screen_compact(None, 1024, 72) {
+            let ui_elements = crate::uia::snapshot_window_elements(active.as_ref().map(|w| w.hwnd), 56);
+            let taskbar_elements = crate::uia::snapshot_taskbar_elements(20);
+            let c_norm = cursor_norm();
+            let under_cursor = crate::uia::element_under_cursor();
+            match capture::capture_screen_compact(None, 1024, 74) {
                 Ok(enc) => {
                     let meta = json!({
                         "ok": true,
                         "screen_w": sw,
                         "screen_h": sh,
                         "dhash": enc.dhash,
+                        "cursor_norm": c_norm,
+                        "under_cursor": under_cursor,
                         "active_window": active.map(|w| w.title).unwrap_or_default(),
                         "open_windows": open_wins,
                         "ui_elements": ui_elements,
-                        "note": "Prefer interact_ui with an element name from ui_elements; coords are normalized 0..1000."
+                        "taskbar_elements": taskbar_elements,
+                        "note": "Prefer interact_ui with a name from ui_elements or taskbar_elements. For annotate_screen, pass `target` or tight `box_2d: [ymin, xmin, ymax, xmax]` (0..1000). Vermilion dot marks exact cursor."
                     });
                     (meta, Some(enc.base64_jpeg))
                 }
@@ -670,6 +1037,7 @@ pub fn execute_agent_tool(
             (json!({ "ok": true, "windows": items }), None)
         }
         "focus_window" => {
+            let _stealth = ActionStealthGuard::enter(state);
             let query = args["query"].as_str().unwrap_or("");
             match focus_window(None, Some(query)) {
                 Ok(win) => {
@@ -677,7 +1045,7 @@ pub fn execute_agent_tool(
                         "koko://action-ripple",
                         json!({ "kind": "focus", "nx": 500, "ny": 500, "label": format!("Focused {}", memory::truncate_chars(&win.title, 28)) }),
                     );
-                    attach_post_action(json!({ "ok": true, "window": win.title }))
+                    attach_post_action(json!({ "ok": true, "window": win.title }), 340)
                 }
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
@@ -687,6 +1055,17 @@ pub fn execute_agent_tool(
                 return (json!({ "ok": false, "error": "Screen actions are disabled by the user." }), None);
             }
             let action = args["action"].as_str().unwrap_or("focus");
+            let confirm_whole_app = args["confirm_whole_app"].as_bool().unwrap_or(false);
+            if action.eq_ignore_ascii_case("close") && !confirm_whole_app {
+                return (
+                    json!({
+                        "ok": false,
+                        "error": "Refused whole-app close because confirm_whole_app was not true. To close an in-app sidebar, message info pane, drawer, popup, modal, or tab, NEVER use control_window — click the panel's Close/X/Back button via interact_ui or click_at, or send press_hotkey(['esc']). Set confirm_whole_app: true ONLY when the user explicitly wants to quit the entire application."
+                    }),
+                    None,
+                );
+            }
+            let _stealth = ActionStealthGuard::enter(state);
             let query = args["query"].as_str();
             match control_window(action, query) {
                 Ok(win) => {
@@ -694,7 +1073,7 @@ pub fn execute_agent_tool(
                         "koko://action",
                         json!({ "label": format!("{} {}", action, memory::truncate_chars(&win.title, 28)) }),
                     );
-                    attach_post_action(json!({ "ok": true, "action": action, "window": win.title }))
+                    attach_post_action(json!({ "ok": true, "action": action, "window": win.title }), 260)
                 }
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
@@ -703,15 +1082,17 @@ pub fn execute_agent_tool(
             if !allow_actions {
                 return (json!({ "ok": false, "error": "Screen actions are disabled by the user." }), None);
             }
+            let _stealth = ActionStealthGuard::enter(state);
             let target = args["target"].as_str().unwrap_or("");
             let role = args["role"].as_str();
             let window = args["window"].as_str();
             let action = args["action"].as_str().unwrap_or("click");
             let value = args["value"].as_str();
+            let clear_first = args["clear_first"].as_bool().unwrap_or(false);
             let press_enter = args["press_enter"].as_bool().unwrap_or(false);
 
-            pause_clickthrough(state, 320);
-            match crate::uia::interact_element(target, role, window, action, value, press_enter) {
+            pause_clickthrough(state, 360);
+            match crate::uia::interact_element(target, role, window, action, value, clear_first, press_enter) {
                 Ok(el) => {
                     let active_title = active_window().map(|w| w.title).unwrap_or_default();
                     memory::record_ui_success(&active_title, &el.role, &el.name, el.nx, el.ny);
@@ -719,7 +1100,7 @@ pub fn execute_agent_tool(
                         "koko://action-ripple",
                         json!({ "kind": action, "nx": el.nx, "ny": el.ny, "label": format!("{} {}", action, memory::truncate_chars(&el.name, 24)) }),
                     );
-                    attach_post_action(json!({ "ok": true, "element": el }))
+                    attach_post_action(json!({ "ok": true, "element": el }), 240)
                 }
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
@@ -756,6 +1137,7 @@ pub fn execute_agent_tool(
             if !allow_actions {
                 return (json!({ "ok": false, "error": "Screen actions are disabled by the user." }), None);
             }
+            let _stealth = ActionStealthGuard::enter(state);
             let nx = args["x"].as_f64().unwrap_or(500.0).clamp(0.0, 1000.0);
             let ny = args["y"].as_f64().unwrap_or(500.0).clamp(0.0, 1000.0);
             let label = args["label"].as_str().unwrap_or("Clicking…");
@@ -763,15 +1145,7 @@ pub fn execute_agent_tool(
             let right_click = args["right_click"].as_bool().unwrap_or(false);
             let (px, py) = norm_to_screen(nx, ny);
 
-            state.emit_event("koko://move", json!({ "nx": nx, "ny": ny, "label": label }));
-            state.emit_event(
-                "koko://action-ripple",
-                json!({ "kind": "click", "nx": nx, "ny": ny, "label": label }),
-            );
-            pause_clickthrough(state, 280);
-            #[cfg(windows)]
-            std::thread::sleep(std::time::Duration::from_millis(75));
-
+            pause_clickthrough(state, 320);
             let act = if right_click {
                 InputAction::RightClick { x: px, y: py }
             } else if double_click {
@@ -780,7 +1154,27 @@ pub fn execute_agent_tool(
                 InputAction::Click { x: px, y: py }
             };
             match perform_input(&act) {
-                Ok(detail) => attach_post_action(json!({ "ok": true, "detail": detail, "px": px, "py": py })),
+                Ok(detail) => attach_post_action(
+                    json!({ "ok": true, "detail": detail, "px": px, "py": py, "label": label }),
+                    240,
+                ),
+                Err(e) => (json!({ "ok": false, "error": e }), None),
+            }
+        }
+        "drag_mouse" => {
+            if !allow_actions {
+                return (json!({ "ok": false, "error": "Screen actions are disabled by the user." }), None);
+            }
+            let _stealth = ActionStealthGuard::enter(state);
+            let fx = args["from_x"].as_f64().unwrap_or(500.0).clamp(0.0, 1000.0);
+            let fy = args["from_y"].as_f64().unwrap_or(500.0).clamp(0.0, 1000.0);
+            let tx = args["to_x"].as_f64().unwrap_or(600.0).clamp(0.0, 1000.0);
+            let ty = args["to_y"].as_f64().unwrap_or(500.0).clamp(0.0, 1000.0);
+            let (x1, y1) = norm_to_screen(fx, fy);
+            let (x2, y2) = norm_to_screen(tx, ty);
+            pause_clickthrough(state, 420);
+            match drag_screen_px(x1, y1, x2, y2) {
+                Ok(detail) => attach_post_action(json!({ "ok": true, "detail": detail }), 240),
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
         }
@@ -788,14 +1182,50 @@ pub fn execute_agent_tool(
             if !allow_actions {
                 return (json!({ "ok": false, "error": "Screen actions are disabled by the user." }), None);
             }
+            let _stealth = ActionStealthGuard::enter(state);
             let text = args["text"].as_str().unwrap_or("");
-            let preview = memory::truncate_chars(text, 24);
-            state.emit_event(
-                "koko://action-ripple",
-                json!({ "kind": "type", "nx": 500, "ny": 500, "label": format!("Typing \"{preview}\"") }),
-            );
-            match perform_input(&InputAction::TypeText { text: text.to_string() }) {
-                Ok(detail) => attach_post_action(json!({ "ok": true, "detail": detail })),
+            let target = args["target"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let clear_first = args["clear_first"].as_bool().unwrap_or(false);
+            let press_enter = args["press_enter"].as_bool().unwrap_or(false);
+
+            // Atomic UIA target typing if `target` is given
+            if let Some(t) = target {
+                pause_clickthrough(state, 360);
+                match crate::uia::interact_element(t, Some("input"), None, "set_value", Some(text), clear_first, press_enter) {
+                    Ok(el) => {
+                        let active_title = active_window().map(|w| w.title).unwrap_or_default();
+                        memory::record_ui_success(&active_title, &el.role, &el.name, el.nx, el.ny);
+                        return attach_post_action(json!({ "ok": true, "element": el }), 240);
+                    }
+                    Err(e) => {
+                        if args.get("x").is_none() || args.get("y").is_none() {
+                            return (json!({ "ok": false, "error": e }), None);
+                        }
+                    }
+                }
+            }
+
+            // Optional atomic click-before-typing coordinates
+            if let (Some(nx), Some(ny)) = (args["x"].as_f64(), args["y"].as_f64()) {
+                let (px, py) = norm_to_screen(nx, ny);
+                pause_clickthrough(state, 320);
+                let _ = perform_input(&InputAction::Click { x: px, y: py });
+                #[cfg(windows)]
+                std::thread::sleep(std::time::Duration::from_millis(75));
+            }
+            if clear_first {
+                let _ = crate::uia::safe_clear_focused_input();
+            }
+            let res = smart_enter_text(text);
+            if res.is_ok() && press_enter {
+                #[cfg(windows)]
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                let _ = perform_input(&InputAction::Hotkey {
+                    keys: vec!["enter".into()],
+                });
+            }
+            match res {
+                Ok(detail) => attach_post_action(json!({ "ok": true, "detail": detail }), 240),
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
         }
@@ -803,6 +1233,7 @@ pub fn execute_agent_tool(
             if !allow_actions {
                 return (json!({ "ok": false, "error": "Screen actions are disabled by the user." }), None);
             }
+            let _stealth = ActionStealthGuard::enter(state);
             let keys: Vec<String> = args["keys"]
                 .as_array()
                 .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
@@ -810,13 +1241,8 @@ pub fn execute_agent_tool(
             if keys.is_empty() {
                 return (json!({ "ok": false, "error": "keys array is empty" }), None);
             }
-            let label = keys.join("+");
-            state.emit_event(
-                "koko://action-ripple",
-                json!({ "kind": "hotkey", "nx": 500, "ny": 500, "label": format!("Pressing {label}") }),
-            );
             match perform_input(&InputAction::Hotkey { keys }) {
-                Ok(detail) => attach_post_action(json!({ "ok": true, "detail": detail })),
+                Ok(detail) => attach_post_action(json!({ "ok": true, "detail": detail }), 220),
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
         }
@@ -824,14 +1250,11 @@ pub fn execute_agent_tool(
             if !allow_actions {
                 return (json!({ "ok": false, "error": "Screen actions are disabled by the user." }), None);
             }
+            let _stealth = ActionStealthGuard::enter(state);
             let dy = args["dy"].as_i64().unwrap_or(-3).clamp(-20, 20) as i32;
-            state.emit_event(
-                "koko://action-ripple",
-                json!({ "kind": "scroll", "nx": 500, "ny": 500, "label": if dy < 0 { "Scrolling down" } else { "Scrolling up" } }),
-            );
-            pause_clickthrough(state, 200);
+            pause_clickthrough(state, 220);
             match perform_input(&InputAction::Scroll { dx: 0, dy }) {
-                Ok(detail) => (json!({ "ok": true, "detail": detail }), None),
+                Ok(detail) => attach_post_action(json!({ "ok": true, "detail": detail }), 180),
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
         }
@@ -839,15 +1262,10 @@ pub fn execute_agent_tool(
             if !allow_actions {
                 return (json!({ "ok": false, "error": "Screen actions are disabled by the user." }), None);
             }
+            let _stealth = ActionStealthGuard::enter(state);
             let target = args["target"].as_str().unwrap_or("");
             match open_target(target) {
-                Ok(opened) => {
-                    state.emit_event(
-                        "koko://action-ripple",
-                        json!({ "kind": "open", "nx": 500, "ny": 500, "label": format!("Opening {}", memory::truncate_chars(&opened, 28)) }),
-                    );
-                    attach_post_action(json!({ "ok": true, "opened": opened }))
-                }
+                Ok(opened) => attach_post_action(json!({ "ok": true, "opened": opened }), 340),
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
         }
@@ -1284,7 +1702,7 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
         })),
         add_behavior(json!({
             "name": "annotate_screen",
-            "description": "Draw crisp live SVG arrows, curved callout plaques with explanations, floating on-screen text notes, circles, boxes, or numbered pins on top of the screen (0..1000 coords). Pass optional `target` label to snap straight onto a native UI control.",
+            "description": "Draw crisp live SVG curved callouts, arrows, floating text notes, circles, boxes, or numbered pins on top of the FULL screen including the taskbar (0..1000 coords). Pass `target` for UI/taskbar icons OR tight `box_2d: [ymin, xmin, ymax, xmax]` around visual targets so the arrow tip stops cleanly outside the target edge.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -1294,16 +1712,19 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
                             "type": "OBJECT",
                             "properties": {
                                 "kind": { "type": "STRING", "enum": ["callout", "arrow", "text", "circle", "box", "pin"] },
-                                "x": { "type": "NUMBER", "description": "0..1000 target X (or arrow tail X if x2/y2 given)" },
-                                "y": { "type": "NUMBER", "description": "0..1000 target Y (or arrow tail Y if x2/y2 given)" },
-                                "x2": { "type": "NUMBER", "description": "Optional arrow tip X (0..1000)" },
-                                "y2": { "type": "NUMBER", "description": "Optional arrow tip Y (0..1000)" },
+                                "x": { "type": "NUMBER", "description": "0..1000 target center X (or arrow tail X only when x2/y2 also set)" },
+                                "y": { "type": "NUMBER", "description": "0..1000 target center Y (or arrow tail Y only when x2/y2 also set)" },
+                                "box_2d": { "type": "ARRAY", "items": { "type": "NUMBER" }, "description": "Preferred tight bounding box [ymin, xmin, ymax, xmax] in 0..1000" },
+                                "from_x": { "type": "NUMBER", "description": "Optional arrow tail origin X (0..1000)" },
+                                "from_y": { "type": "NUMBER", "description": "Optional arrow tail origin Y (0..1000)" },
+                                "x2": { "type": "NUMBER", "description": "Optional explicit arrow tip X (0..1000)" },
+                                "y2": { "type": "NUMBER", "description": "Optional explicit arrow tip Y (0..1000)" },
                                 "w": { "type": "NUMBER" },
                                 "h": { "type": "NUMBER" },
                                 "r": { "type": "NUMBER" },
                                 "title": { "type": "STRING", "description": "Short bold heading for callout/text plaques" },
                                 "label": { "type": "STRING", "description": "Explanation or label text (wrapped cleanly)" },
-                                "target": { "type": "STRING", "description": "Optional native UI control name to snap coordinates to" }
+                                "target": { "type": "STRING", "description": "Optional UI control or taskbar icon label e.g. 'WhatsApp', 'Docker Desktop', 'Save'" }
                             },
                             "required": ["kind"]
                         }
@@ -1356,27 +1777,29 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
         decls.extend([
             add_behavior(json!({
                 "name": "control_window",
-                "description": "Control an open window reliably via native Win32 APIs (focus, minimize, maximize, restore, close, snap_left, snap_right, minimize_all). Omit query to target the active window.",
+                "description": "Control an ENTIRE top-level OS window via Win32 (focus, minimize, maximize, restore, close, snap_left, snap_right, minimize_all). NEVER use action='close' to dismiss an in-app sidebar, message info pane, drawer, popup, modal, or tab — use interact_ui/click_at/Esc for those!",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
                         "action": { "type": "STRING", "enum": ["focus", "minimize", "maximize", "restore", "close", "snap_left", "snap_right", "minimize_all"] },
-                        "query": { "type": "STRING" }
+                        "query": { "type": "STRING" },
+                        "confirm_whole_app": { "type": "BOOLEAN", "description": "Required true ONLY when the user explicitly asked to quit/close the entire application window." }
                     },
                     "required": ["action"]
                 }
             })),
             add_behavior(json!({
                 "name": "interact_ui",
-                "description": "Click, double-click, right-click, or set text on a named native UI control using Windows UI Automation (much more accurate than guessing pixels).",
+                "description": "Click, double-click, right-click, or safely enter text on a named native UI control or taskbar icon using Windows UI Automation (much more accurate than guessing pixels).",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "target": { "type": "STRING", "description": "Visible control label e.g. 'Save', 'Address and search bar', 'Send'" },
+                        "target": { "type": "STRING", "description": "Visible control or taskbar icon label e.g. 'Type a message', 'WhatsApp', 'Save', 'Close'" },
                         "role": { "type": "STRING", "enum": ["button", "input", "tab", "menu", "link", "combo", "check", "item"] },
                         "window": { "type": "STRING", "description": "Optional window title/alias to focus first" },
                         "action": { "type": "STRING", "enum": ["click", "double_click", "right_click", "set_value"] },
-                        "value": { "type": "STRING", "description": "Text to type when action is set_value" },
+                        "value": { "type": "STRING", "description": "Text to enter when action is set_value" },
+                        "clear_first": { "type": "BOOLEAN", "description": "Clear existing input safely first (default false; never Ctrl+A whole pages)" },
                         "press_enter": { "type": "BOOLEAN" }
                     },
                     "required": ["target"]
@@ -1410,17 +1833,38 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
                 }
             })),
             add_behavior(json!({
-                "name": "type_text",
-                "description": "Type text into the focused input field.",
+                "name": "drag_mouse",
+                "description": "Smoothly drag left mouse button from (from_x, from_y) to (to_x, to_y) in normalized 0..1000 coordinates.",
                 "parameters": {
                     "type": "OBJECT",
-                    "properties": { "text": { "type": "STRING" } },
+                    "properties": {
+                        "from_x": { "type": "NUMBER" },
+                        "from_y": { "type": "NUMBER" },
+                        "to_x": { "type": "NUMBER" },
+                        "to_y": { "type": "NUMBER" }
+                    },
+                    "required": ["from_x", "from_y", "to_x", "to_y"]
+                }
+            })),
+            add_behavior(json!({
+                "name": "type_text",
+                "description": "Type or paste text safely into the target app's input (optionally clicking `target` UI label or `x,y` first, and optionally pressing Enter).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "text": { "type": "STRING" },
+                        "target": { "type": "STRING", "description": "Optional UIA input name to focus first" },
+                        "x": { "type": "NUMBER", "description": "Optional 0..1000 X to click first" },
+                        "y": { "type": "NUMBER", "description": "Optional 0..1000 Y to click first" },
+                        "clear_first": { "type": "BOOLEAN" },
+                        "press_enter": { "type": "BOOLEAN" }
+                    },
                     "required": ["text"]
                 }
             })),
             add_behavior(json!({
                 "name": "press_hotkey",
-                "description": "Press key combo like [\"ctrl\",\"l\"], [\"win\",\"e\"], [\"alt\",\"tab\"], or media keys (volume_up, media_play_pause).",
+                "description": "Press key combo like [\"ctrl\",\"l\"], [\"win\",\"e\"], [\"alt\",\"tab\"], [\"esc\"], or media keys (volume_up, media_play_pause).",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": { "keys": { "type": "ARRAY", "items": { "type": "STRING" } } },
@@ -1457,6 +1901,9 @@ fn win_window_info(hwnd: windows::Win32::Foundation::HWND) -> Option<WindowInfo>
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowTextW, IsWindowVisible};
 
     unsafe {
+        if is_own_process_hwnd(hwnd.0 as u64) {
+            return None;
+        }
         if !IsWindowVisible(hwnd).as_bool() {
             return None;
         }
@@ -1466,7 +1913,7 @@ fn win_window_info(hwnd: windows::Win32::Foundation::HWND) -> Option<WindowInfo>
             return None;
         }
         let title = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
-        if title.is_empty() || title == "koko" {
+        if title.is_empty() || title.eq_ignore_ascii_case("koko") || title.starts_with("koko ") {
             return None;
         }
         let mut rc = RECT::default();
@@ -1488,12 +1935,20 @@ fn win_window_info(hwnd: windows::Win32::Foundation::HWND) -> Option<WindowInfo>
 
 #[cfg(windows)]
 fn win_active_window() -> Option<WindowInfo> {
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.0.is_null() {
-        return None;
+    if hwnd.0 as u64 != 0 && !is_own_process_hwnd(hwnd.0 as u64) {
+        if let Some(info) = win_window_info(hwnd) {
+            return Some(info);
+        }
     }
-    win_window_info(hwnd)
+    if let Some(ext) = best_external_hwnd(None) {
+        if let Some(info) = win_window_info(HWND(ext as *mut _)) {
+            return Some(info);
+        }
+    }
+    win_list_windows(1).into_iter().next()
 }
 
 #[cfg(windows)]
@@ -1714,24 +2169,34 @@ fn win_perform_input(action: &InputAction) -> Result<String, String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
         KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-        MOUSEINPUT, VIRTUAL_KEY,
+        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+        MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
 
     unsafe {
         match action {
             InputAction::Click { x, y }
             | InputAction::DoubleClick { x, y }
             | InputAction::RightClick { x, y } => {
-                let sw = (GetSystemMetrics(SM_CXSCREEN) - 1).max(1) as f64;
-                let sh = (GetSystemMetrics(SM_CYSCREEN) - 1).max(1) as f64;
-                let ax = ((*x as f64) * 65535.0 / sw).clamp(0.0, 65535.0) as i32;
-                let ay = ((*y as f64) * 65535.0 / sh).clamp(0.0, 65535.0) as i32;
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = (GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1).max(1) as f64;
+                let vh = (GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1).max(1) as f64;
+                let ax = (((*x - vx) as f64) * 65535.0 / vw).clamp(0.0, 65535.0) as i32;
+                let ay = (((*y - vy) as f64) * 65535.0 / vh).clamp(0.0, 65535.0) as i32;
                 let mv = INPUT {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT { dx: ax, dy: ay, dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ..Default::default() },
+                        mi: MOUSEINPUT {
+                            dx: ax,
+                            dy: ay,
+                            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            ..Default::default()
+                        },
                     },
                 };
                 let (d_flag, u_flag) = if matches!(action, InputAction::RightClick { .. }) {
@@ -2302,5 +2767,45 @@ mod tests {
             false,
         );
         assert_eq!(rec["ok"], true);
+    }
+
+    #[test]
+    fn control_window_guards_whole_app_close() {
+        let state = AppState::new("tok".into());
+        let (blocked, _) = execute_agent_tool(
+            &state,
+            "control_window",
+            &json!({ "action": "close", "window": "vscode" }),
+            true,
+        );
+        assert_eq!(blocked["ok"], false);
+        let err_msg = blocked["error"].as_str().unwrap_or("").to_ascii_lowercase();
+        assert!(err_msg.contains("confirm_whole_app") || err_msg.contains("sidebar") || err_msg.contains("entire"));
+
+        let (allowed, _) = execute_agent_tool(
+            &state,
+            "control_window",
+            &json!({ "action": "close", "window": "vscode", "confirm_whole_app": true }),
+            true,
+        );
+        assert_eq!(allowed["ok"], true);
+    }
+
+    #[test]
+    fn normalize_annotations_converts_box_2d_and_snaps_taskbar_target_box() {
+        let items = normalize_annotations(vec![
+            json!({ "kind": "callout", "box_2d": [100, 200, 300, 400], "title": "Box", "label": "Target region" }),
+            json!({ "kind": "callout", "target": "WhatsApp icon", "title": "WhatsApp", "label": "Click to open WhatsApp" }),
+        ]);
+        assert_eq!(items.len(), 2);
+        // box_2d [ymin=100, xmin=200, ymax=300, xmax=400] -> center (300, 200), target_box [200, 100, 200, 200]
+        assert_eq!(items[0]["x"].as_f64(), Some(300.0));
+        assert_eq!(items[0]["y"].as_f64(), Some(200.0));
+        assert_eq!(items[0]["target_box"], json!([200.0, 100.0, 200.0, 200.0]));
+
+        // Mock taskbar "WhatsApp" is at (520, 976), box_norm [504, 956, 32, 40]
+        assert_eq!(items[1]["x"].as_f64(), Some(520.0));
+        assert_eq!(items[1]["y"].as_f64(), Some(976.0));
+        assert_eq!(items[1]["target_box"], json!([504.0, 956.0, 32.0, 40.0]));
     }
 }
