@@ -176,6 +176,8 @@ export class BinaryLiveClient {
   private suppressedTurnId: number | null = null;
   private activeModelTurnId: number | null = null;
   private active = false;
+  private hadError = false;
+  private lastSilenceKeepaliveAt = 0;
   private callbacks: LiveClientCallbacks = {};
 
   get isActive(): boolean {
@@ -203,6 +205,8 @@ export class BinaryLiveClient {
   async start(wsUrl: string, callbacks: LiveClientCallbacks, initialPrompt?: string): Promise<void> {
     this.stop();
     this.active = true;
+    this.hadError = false;
+    this.lastSilenceKeepaliveAt = 0;
     this.callbacks = callbacks;
     this.muted = false;
     this.inSpeech = false;
@@ -286,6 +290,7 @@ export class BinaryLiveClient {
             this.suppressedTurnId = null;
             this.callbacks.onTurnComplete?.(msg.turn_id);
           } else if (msg.type === 'error') {
+            this.hadError = true;
             this.callbacks.onError?.(msg.message || 'Live voice error');
           }
         } catch {
@@ -296,6 +301,7 @@ export class BinaryLiveClient {
 
     ws.onerror = () => {
       if (!this.active) return;
+      this.hadError = true;
       this.callbacks.onError?.('Live WebSocket connection failed');
     };
 
@@ -303,7 +309,9 @@ export class BinaryLiveClient {
       if (!this.active) return;
       this.active = false;
       this.teardownAudio();
-      this.callbacks.onState?.('closed');
+      if (!this.hadError) {
+        this.callbacks.onState?.('closed');
+      }
     };
 
     // Wait briefly for socket open before starting microphone
@@ -441,21 +449,30 @@ export class BinaryLiveClient {
           this.ws!.send(data.pcm);
         }
       } else if (this.inSpeech) {
-        if (now - this.lastSpeechAt <= 520) {
+        const sinceSpeech = now - this.lastSpeechAt;
+        if (sinceSpeech <= 520) {
           if (socketOpen) {
             this.ws!.send(data.pcm);
           }
+        } else if (sinceSpeech <= 1400) {
+          // Send clean zeroed PCM so server-side VAD detects end-of-turn cleanly without room noise
+          if (socketOpen) {
+            this.ws!.send(new ArrayBuffer(data.pcm.byteLength));
+          }
         } else {
           this.inSpeech = false;
+          this.lastSilenceKeepaliveAt = now;
           this.preRoll = [];
-          if (socketOpen) {
-            this.ws!.send(JSON.stringify({ type: 'audio_stream_end' }));
-          }
         }
       } else {
         this.preRoll.push(data.pcm);
         if (this.preRoll.length > 4) {
           this.preRoll.shift();
+        }
+        // Keep upstream Live session warm with a silent frame every 2s
+        if (socketOpen && now - this.lastSilenceKeepaliveAt >= 2000) {
+          this.lastSilenceKeepaliveAt = now;
+          this.ws!.send(new ArrayBuffer(data.pcm.byteLength));
         }
       }
     };

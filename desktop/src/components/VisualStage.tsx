@@ -44,40 +44,85 @@ export function VisualStage({ deck, dockRect, layout = 'auto', onAction, onFocus
     const vp = vpSize;
     const avoidRect = dockRect ?? { x: vp.w - 420, y: vp.h - 76, w: 392, h: 48 };
     if (layout === 'right-stack') {
-      // Right margin stays clear of centered HUD down the full screen height at >=1280px;
-      // overflow cards spill cleanly into the left column below the mock window without overlapping.
+      // Spatial placement honoring card.anchor_x/anchor_y (0..1000) when present;
+      // unanchored cards cleanly fill the right column and spill to the left below the mock window.
       const gap = 14;
       const top = 66;
       const bottomEdge = vp.h - 16;
+      const minX = 18;
       const out: { x: number; y: number }[] = [];
+      const placed: { x: number; y: number; w: number; h: number }[] = [];
+      const overlaps = (
+        a: { x: number; y: number; w: number; h: number },
+        b: { x: number; y: number; w: number; h: number }
+      ) =>
+        a.x < b.x + b.w + gap &&
+        a.x + a.w + gap > b.x &&
+        a.y < b.y + b.h + gap &&
+        a.y + a.h + gap > b.y;
+
       let yRight = top;
-      const rightX = Math.max(18, vp.w - 18 - (sizes[0]?.w || 336));
-      const rightClearOfHud = rightX >= avoidRect.x + avoidRect.w + 8;
+      const rightX0 = Math.max(minX, vp.w - 18 - (sizes[0]?.w || 336));
+      const rightClearOfHud = rightX0 >= avoidRect.x + avoidRect.w + 8;
       const rightLimit = rightClearOfHud ? bottomEdge : Math.min(bottomEdge, avoidRect.y - 16);
       let yLeft = deck.anchorRect ? Math.min(deck.anchorRect.y + deck.anchorRect.h + 18, vp.h - 210) : top;
-      const leftX = 18;
 
-      for (const s of sizes) {
-        const curRightX = Math.max(18, vp.w - 18 - s.w);
+      for (let i = 0; i < sizes.length; i++) {
+        const s = sizes[i];
+        const card = deck.cards[i];
+        const maxX = Math.max(minX, vp.w - 18 - s.w);
+        const maxY = Math.max(top, bottomEdge - s.h);
+
+        if (card?.anchor_x != null && card?.anchor_y != null && Number.isFinite(card.anchor_x) && Number.isFinite(card.anchor_y)) {
+          const ax = (Math.max(0, Math.min(1000, card.anchor_x)) / 1000) * vp.w;
+          const ay = (Math.max(0, Math.min(1000, card.anchor_y)) / 1000) * vp.h;
+          const preferRight = ax + 48 + s.w <= vp.w - 18;
+          const rX = Math.max(minX, Math.min(maxX, ax + 48));
+          const lX = Math.max(minX, Math.min(maxX, ax - s.w - 48));
+          const baseY = Math.max(top, Math.min(maxY, ay - s.h * 0.5));
+          const cands = [
+            { x: preferRight ? rX : lX, y: baseY },
+            { x: preferRight ? lX : rX, y: baseY },
+            { x: preferRight ? rX : lX, y: Math.max(top, Math.min(maxY, baseY - 120)) },
+            { x: maxX, y: top },
+            { x: minX, y: Math.max(top, Math.min(maxY, yLeft)) },
+          ];
+          const chosen =
+            cands.find((c) => {
+              const box = { x: c.x, y: c.y, w: s.w, h: s.h };
+              return !overlaps(box, avoidRect) && placed.every((p) => !overlaps(box, p));
+            }) ?? { x: maxX, y: baseY };
+          out.push(chosen);
+          placed.push({ x: chosen.x, y: chosen.y, w: s.w, h: s.h });
+          continue;
+        }
+
+        const curRightX = maxX;
+        let cand = { x: curRightX, y: yRight };
         if (yRight + s.h <= rightLimit || out.length === 0) {
-          out.push({ x: curRightX, y: yRight });
-          yRight += s.h + gap;
-        } else {
-          // If left column would overflow below bottomEdge, shift up from bottom so cards never stack atop each other
-          const prevLeftBottom = yLeft;
-          const maxTop = bottomEdge - s.h;
-          const placedY = Math.max(top, Math.min(prevLeftBottom, maxTop));
-          if (out.length > 0 && prevLeftBottom > maxTop) {
-            // Stack upward gently inside left column starting from top if two cards spill
-            const leftSpillIdx = out.filter((p) => p.x === leftX).length;
-            if (leftSpillIdx > 0) {
-              out.push({ x: leftX, y: Math.max(top, top + leftSpillIdx * (s.h + gap)) });
-              yLeft = Math.max(top, top + (leftSpillIdx + 1) * (s.h + gap));
-              continue;
+          for (let k = 0; k < 4; k++) {
+            const hit = placed.find((p) => overlaps({ x: cand.x, y: cand.y, w: s.w, h: s.h }, p));
+            if (!hit) break;
+            if (hit.y + hit.h + gap + s.h <= rightLimit) cand.y = hit.y + hit.h + gap;
+            else {
+              cand = { x: minX, y: Math.max(top, Math.min(maxY, yLeft)) };
+              break;
             }
           }
-          out.push({ x: leftX, y: placedY });
-          yLeft = placedY + s.h + gap;
+          if (cand.x === curRightX) yRight = cand.y + s.h + gap;
+          else yLeft = cand.y + s.h + gap;
+          out.push(cand);
+          placed.push({ x: cand.x, y: cand.y, w: s.w, h: s.h });
+        } else {
+          const placedY = Math.max(top, Math.min(yLeft, maxY));
+          cand = { x: minX, y: placedY };
+          const leftSpillIdx = out.filter((p) => p.x === minX).length;
+          if (leftSpillIdx > 0 && yLeft > maxY) {
+            cand.y = Math.max(top, Math.min(maxY, top + leftSpillIdx * (s.h + gap)));
+          }
+          yLeft = cand.y + s.h + gap;
+          out.push(cand);
+          placed.push({ x: cand.x, y: cand.y, w: s.w, h: s.h });
         }
       }
       setPositions(out);

@@ -79,15 +79,35 @@ pub fn active_window() -> Option<WindowInfo> {
     }
 }
 
+fn expand_app_alias_for_window(query: &str) -> Vec<String> {
+    let ql = query.trim().to_ascii_lowercase();
+    let mut cands = vec![ql.clone()];
+    match ql.as_str() {
+        "vscode" | "vs code" | "code" => cands.push("visual studio code".into()),
+        "chrome" | "browser" => cands.push("google chrome".into()),
+        "edge" => cands.push("microsoft edge".into()),
+        "explorer" | "files" => cands.push("file explorer".into()),
+        "terminal" | "wt" => {
+            cands.push("windows terminal".into());
+            cands.push("powershell".into());
+        }
+        "task manager" | "taskmgr" => cands.push("task manager".into()),
+        "calc" => cands.push("calculator".into()),
+        _ => {}
+    }
+    cands
+}
+
 pub fn focus_window(hwnd: Option<u64>, query: Option<&str>) -> Result<WindowInfo, String> {
     let windows = list_windows(40);
     let target = if let Some(h) = hwnd {
         windows.into_iter().find(|w| w.hwnd == h)
     } else if let Some(q) = query {
-        let ql = q.to_ascii_lowercase();
-        windows
-            .into_iter()
-            .find(|w| w.title.to_ascii_lowercase().contains(&ql))
+        let aliases = expand_app_alias_for_window(q);
+        windows.into_iter().find(|w| {
+            let tl = w.title.to_ascii_lowercase();
+            aliases.iter().any(|a| !a.is_empty() && tl.contains(a.as_str()))
+        })
     } else {
         None
     }
@@ -96,6 +116,42 @@ pub fn focus_window(hwnd: Option<u64>, query: Option<&str>) -> Result<WindowInfo
     #[cfg(windows)]
     {
         win_focus_window(target.hwnd)?;
+    }
+    Ok(target)
+}
+
+pub fn control_window(action: &str, query: Option<&str>) -> Result<WindowInfo, String> {
+    let act = action.trim().to_ascii_lowercase();
+    if act == "minimize_all" {
+        #[cfg(windows)]
+        {
+            win_minimize_all()?;
+        }
+        return Ok(WindowInfo {
+            hwnd: 0,
+            title: "Desktop".into(),
+            rect: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        });
+    }
+
+    let target = match query.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(q) => {
+            let windows = list_windows(40);
+            let aliases = expand_app_alias_for_window(q);
+            windows
+                .into_iter()
+                .find(|w| {
+                    let tl = w.title.to_ascii_lowercase();
+                    aliases.iter().any(|a| !a.is_empty() && tl.contains(a.as_str()))
+                })
+                .ok_or_else(|| format!("No open window matching '{q}'"))?
+        }
+        None => active_window().ok_or_else(|| "No active window found".to_string())?,
+    };
+
+    #[cfg(windows)]
+    {
+        win_control_window(target.hwnd, &act)?;
     }
     Ok(target)
 }
@@ -136,29 +192,376 @@ pub fn clipboard_write(text: &str) -> Result<(), String> {
     }
 }
 
-/// Safe app / URL opener — blocks shell metacharacters and arbitrary command chains.
-pub fn open_target(target: &str) -> Result<String, String> {
-    let clean = target.trim();
+fn looks_like_bare_domain(s: &str) -> bool {
+    if s.contains(' ') || s.contains('\\') || s.contains(':') {
+        return false;
+    }
+    let host = s.split('/').next().unwrap_or(s).to_ascii_lowercase();
+    let tlds = [".com", ".org", ".net", ".io", ".dev", ".ai", ".edu", ".gov", ".app", ".co"];
+    host.contains('.') && tlds.iter().any(|tld| host.ends_with(tld))
+}
+
+/// 4-tier smart target resolver:
+///   1. URLs / bare domains / `ms-settings:` URIs
+///   2. Learned local app paths from `brain.json`
+///   3. Built-in dictionary for user folders, Windows Settings pages, and common executables
+///   4. Start Menu `.lnk` and `%LOCALAPPDATA%\Programs` search (Windows only)
+pub fn resolve_open_target(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
     if clean.is_empty() {
         return Err("Empty target".into());
     }
-    let bad = ['&', '|', ';', '`', '$', '\n', '\r', '>', '<'];
-    if clean.chars().any(|c| bad.contains(&c)) {
+    let is_url = clean.starts_with("https://") || clean.starts_with("http://");
+    let is_settings_uri = clean.starts_with("ms-settings:");
+    let hard_bad = [';', '|', '`', '$', '\n', '\r', '>', '<'];
+    if clean.chars().any(|c| hard_bad.contains(&c)) {
         return Err("Blocked unsafe characters in open target".into());
     }
-    let is_url = clean.starts_with("https://") || clean.starts_with("http://");
-    let is_safe_app = clean
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | '\\' | ':' | '/'));
-    if !is_url && !is_safe_app {
-        return Err("Only http(s) URLs or plain app names/paths are allowed".into());
+    if !is_url && clean.contains('&') {
+        return Err("Blocked unsafe characters in open target".into());
+    }
+
+    // Tier 1: Direct URLs, bare domains, and ms-settings URIs
+    if is_url || is_settings_uri {
+        return Ok(clean.to_string());
+    }
+    if looks_like_bare_domain(clean) {
+        return Ok(format!("https://{clean}"));
+    }
+
+    // Reject weird punctuation in app names/paths
+    let is_safe_app = clean.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '-' | '_' | ' ' | '\\' | ':' | '/' | '(' | ')' | '%')
+    });
+    if !is_safe_app {
+        return Err("Only http(s) URLs, ms-settings URIs, or plain app names/paths are allowed".into());
+    }
+
+    let key = clean.to_ascii_lowercase();
+
+    // Tier 2: Learned local app path from brain.json
+    if let Some(learned) = memory::lookup_learned_app(&key) {
+        #[cfg(windows)]
+        if std::path::Path::new(&learned).exists() || learned.starts_with("ms-settings:") {
+            return Ok(learned);
+        }
+        #[cfg(not(windows))]
+        return Ok(learned);
+    }
+
+    // Tier 3: Built-in dictionary (folders, Windows Settings pages, common apps)
+    let mapped: Option<String> = match key.as_str() {
+        "downloads" | "download folder" => dirs::download_dir().map(|p| p.to_string_lossy().to_string()),
+        "documents" | "docs" | "documents folder" => dirs::document_dir().map(|p| p.to_string_lossy().to_string()),
+        "desktop" => dirs::desktop_dir().map(|p| p.to_string_lossy().to_string()),
+        "pictures" | "photos" => dirs::picture_dir().map(|p| p.to_string_lossy().to_string()),
+        "settings" | "windows settings" => Some("ms-settings:".into()),
+        "bluetooth" | "bluetooth settings" => Some("ms-settings:bluetooth".into()),
+        "wifi" | "wi-fi" | "wifi settings" => Some("ms-settings:network-wifi".into()),
+        "network" | "network settings" => Some("ms-settings:network".into()),
+        "sound" | "audio" | "sound settings" => Some("ms-settings:sound".into()),
+        "display" | "display settings" => Some("ms-settings:display".into()),
+        "apps" | "installed apps" => Some("ms-settings:appsfeatures".into()),
+        "windows update" | "update" => Some("ms-settings:windowsupdate".into()),
+        "vscode" | "vs code" | "visual studio code" | "code" => Some("code".into()),
+        "chrome" | "google chrome" => Some("chrome".into()),
+        "edge" | "microsoft edge" => Some("msedge".into()),
+        "explorer" | "file explorer" | "files" => Some("explorer.exe".into()),
+        "terminal" | "windows terminal" | "wt" => Some("wt.exe".into()),
+        "powershell" => Some("powershell.exe".into()),
+        "cmd" | "command prompt" => Some("cmd.exe".into()),
+        "task manager" | "taskmgr" => Some("taskmgr.exe".into()),
+        "calculator" | "calc" => Some("calc.exe".into()),
+        "notepad" => Some("notepad.exe".into()),
+        "paint" => Some("mspaint.exe".into()),
+        "snipping tool" | "snip" => Some("ms-screenclip:".into()),
+        _ => None,
+    };
+    if let Some(m) = mapped {
+        return Ok(m);
+    }
+
+    // Tier 4: Search Start Menu .lnk shortcuts & %LOCALAPPDATA%\Programs on Windows
+    #[cfg(windows)]
+    if let Some(found) = win_find_installed_app(&key) {
+        memory::record_app_launch(clean, &found);
+        return Ok(found);
+    }
+
+    Ok(clean.to_string())
+}
+
+/// Safe app / URL opener — blocks shell metacharacters and arbitrary command chains.
+pub fn open_target(target: &str) -> Result<String, String> {
+    let resolved = resolve_open_target(target)?;
+    #[cfg(windows)]
+    {
+        win_shell_open(&resolved)?;
+    }
+    memory::record_app_launch(target, &resolved);
+    Ok(resolved)
+}
+
+/// Blocks clearly destructive or secret-exfiltrating CLI commands before execution.
+pub fn is_safe_cli_command(cmd: &str) -> Result<(), String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Err("Empty CLI command".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let blocked = [
+        "format-volume",
+        "clear-disk",
+        "diskpart",
+        "cipher /w",
+        "bcdedit",
+        "vssadmin delete",
+        "reg delete hklm",
+        "remove-item c:\\windows",
+        "rm -rf /",
+        "rd /s /q c:\\windows",
+        "rmdir /s /q c:\\windows",
+        "system32\\config",
+        "/opt/antigravity/tokens",
+        ":(){ :|:& };:",
+    ];
+    for pat in blocked {
+        if lower.contains(pat) {
+            return Err(format!("Blocked unsafe CLI pattern: {pat}"));
+        }
+    }
+    if (lower.contains("remove-item") || lower.contains("del ") || lower.contains("rd "))
+        && lower.contains("system32")
+    {
+        return Err("Blocked command targeting System32".into());
+    }
+    Ok(())
+}
+
+/// Runs a short-lived PowerShell command (12s timeout, hidden console window on Windows).
+pub fn run_cli_sync(command: &str, cwd: Option<&str>) -> Value {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    if let Err(e) = is_safe_cli_command(command) {
+        memory::record_cli_outcome(command, false, &e);
+        return json!({ "ok": false, "error": e, "exit_code": -1, "stdout": "", "stderr": e });
     }
 
     #[cfg(windows)]
-    {
-        win_shell_open(clean)?;
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command]);
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        if std::path::Path::new(dir).is_dir() {
+            cmd.current_dir(dir);
+        }
     }
-    Ok(clean.to_string())
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("Failed launching shell: {e}");
+            memory::record_cli_outcome(command, false, &msg);
+            return json!({ "ok": false, "error": msg, "exit_code": -1, "stdout": "", "stderr": msg });
+        }
+    };
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = out.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let start = Instant::now();
+    let timeout = Duration::from_secs(12);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
+    let ok = !timed_out && exit_code == 0;
+    let out_trunc = memory::truncate_chars(stdout.trim(), 2400);
+    let err_trunc = memory::truncate_chars(stderr.trim(), 1200);
+    memory::record_cli_outcome(
+        command,
+        ok,
+        if timed_out {
+            "timed out after 12s"
+        } else if !err_trunc.is_empty() {
+            &err_trunc
+        } else {
+            &out_trunc
+        },
+    );
+
+    json!({
+        "ok": ok,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "stdout": out_trunc,
+        "stderr": err_trunc,
+    })
+}
+
+/// Normalizes annotation payloads (`callout`, `arrow`, `text`, `circle`, `box`, `pin`),
+/// snaps named `target` elements via UIA, and auto-generates unobstructed arrow tails when omitted.
+pub fn normalize_annotations(items: Vec<Value>) -> Vec<Value> {
+    let mut out = Vec::new();
+    for raw in items.into_iter().take(12) {
+        let Some(obj) = raw.as_object() else { continue };
+        let raw_kind = obj
+            .get("kind")
+            .or_else(|| obj.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("callout")
+            .trim()
+            .to_ascii_lowercase();
+        let kind = match raw_kind.as_str() {
+            "arrow" => "arrow",
+            "callout" | "pointer" => "callout",
+            "text" | "note" | "explain" => "text",
+            "circle" | "ring" => "circle",
+            "box" | "rect" | "highlight" => "box",
+            "pin" => "pin",
+            _ => "callout",
+        };
+
+        let mut x = obj.get("x").and_then(|v| v.as_f64());
+        let mut y = obj.get("y").and_then(|v| v.as_f64());
+        let mut x2 = obj.get("x2").and_then(|v| v.as_f64());
+        let mut y2 = obj.get("y2").and_then(|v| v.as_f64());
+        let mut w = obj.get("w").and_then(|v| v.as_f64());
+        let mut h = obj.get("h").and_then(|v| v.as_f64());
+
+        let label = obj
+            .get("label")
+            .or_else(|| obj.get("text"))
+            .or_else(|| obj.get("body"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let target_name = obj
+            .get("target")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Snap to native UIA element when target is provided (or x/y omitted with label)
+        let snap_query = target_name.or_else(|| {
+            if x.is_none() || y.is_none() {
+                label.as_deref()
+            } else {
+                None
+            }
+        });
+        if let Some(q) = snap_query {
+            if let Some(el) = crate::uia::find_element_for_annotation(q) {
+                if kind == "box" {
+                    x = Some(el.box_norm[0] as f64);
+                    y = Some(el.box_norm[1] as f64);
+                    w = Some(el.box_norm[2] as f64);
+                    h = Some(el.box_norm[3] as f64);
+                } else {
+                    x = Some(el.nx as f64);
+                    y = Some(el.ny as f64);
+                }
+            }
+        }
+
+        let mut tx = x.unwrap_or(500.0).clamp(15.0, 985.0);
+        let mut ty = y.unwrap_or(450.0).clamp(20.0, 960.0);
+
+        // If `arrow` omits x2/y2, treat (x, y) as the target TIP and auto-place a clear tail!
+        if kind == "arrow" && (x2.is_none() || y2.is_none()) {
+            let tip_x = tx;
+            let tip_y = ty;
+            let tail_dx = if tip_x > 560.0 { -130.0 } else { 130.0 };
+            let tail_dy = if tip_y < 240.0 { 95.0 } else { -85.0 };
+            tx = (tip_x + tail_dx).clamp(30.0, 970.0);
+            ty = (tip_y + tail_dy).clamp(30.0, 820.0);
+            x2 = Some(tip_x);
+            y2 = Some(tip_y);
+        }
+
+        let mut item = json!({
+            "kind": kind,
+            "x": tx,
+            "y": ty,
+        });
+        if let Some(v) = x2 {
+            item["x2"] = json!(v.clamp(10.0, 990.0));
+        }
+        if let Some(v) = y2 {
+            item["y2"] = json!(v.clamp(10.0, 980.0));
+        }
+        if let Some(v) = w {
+            item["w"] = json!(v.clamp(20.0, 960.0));
+        }
+        if let Some(v) = h {
+            item["h"] = json!(v.clamp(16.0, 900.0));
+        }
+        if let Some(r) = obj.get("r").and_then(|v| v.as_f64()) {
+            item["r"] = json!(r.clamp(14.0, 350.0));
+        }
+        if let Some(t) = title {
+            item["title"] = json!(t);
+        }
+        if let Some(l) = label {
+            item["label"] = json!(l);
+        }
+        out.push(item);
+    }
+    out
 }
 
 /// Pause overlay click-through capture briefly so Koko's own SendInput clicks pass cleanly to the app below.
@@ -166,6 +569,27 @@ fn pause_clickthrough(state: &AppState, ms: u64) {
     state
         .clickthrough_pause_until_ms
         .store(now_epoch_ms().saturating_add(ms), Ordering::SeqCst);
+}
+
+fn attach_post_action(mut res: Value) -> (Value, Option<String>) {
+    #[cfg(windows)]
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    let active = active_window().map(|w| w.title).unwrap_or_default();
+    let ui_elements = crate::uia::snapshot_window_elements(None, 24);
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert(
+            "post_action".into(),
+            json!({
+                "active_window": active,
+                "ui_elements": ui_elements,
+            }),
+        );
+    }
+    let jpg = capture::capture_screen_compact(None, 1024, 72)
+        .ok()
+        .map(|enc| enc.base64_jpeg);
+    (res, jpg)
 }
 
 /// Shared tool executor used by BOTH Gemini Live 1 (`live.rs`) and text-to-action agent (`gemini.rs`).
@@ -180,6 +604,11 @@ pub fn execute_agent_tool(
         "inspect_screen" => {
             let (sw, sh) = screen_size();
             let active = active_window();
+            let open_wins: Vec<String> = list_windows(8)
+                .into_iter()
+                .map(|w| memory::truncate_chars(&w.title, 60))
+                .collect();
+            let ui_elements = crate::uia::snapshot_window_elements(active.as_ref().map(|w| w.hwnd), 36);
             match capture::capture_screen_compact(None, 1024, 72) {
                 Ok(enc) => {
                     let meta = json!({
@@ -188,7 +617,9 @@ pub fn execute_agent_tool(
                         "screen_h": sh,
                         "dhash": enc.dhash,
                         "active_window": active.map(|w| w.title).unwrap_or_default(),
-                        "note": "Use normalized 0..1000 coordinates (0,0 top-left, 1000,1000 bottom-right) for click_at/move_koko."
+                        "open_windows": open_wins,
+                        "ui_elements": ui_elements,
+                        "note": "Prefer interact_ui with an element name from ui_elements; coords are normalized 0..1000."
                     });
                     (meta, Some(enc.base64_jpeg))
                 }
@@ -219,8 +650,9 @@ pub fn execute_agent_tool(
             (json!({ "ok": true, "nx": nx, "ny": ny }), None)
         }
         "annotate_screen" => {
-            let items = args["items"].as_array().cloned().unwrap_or_default();
-            let ttl_sec = args["ttl_sec"].as_u64().unwrap_or(12).clamp(2, 60);
+            let raw_items = args["items"].as_array().cloned().unwrap_or_default();
+            let items = normalize_annotations(raw_items);
+            let ttl_sec = args["ttl_sec"].as_u64().unwrap_or(14).clamp(2, 60);
             let count = items.len();
             let payload = json!({ "items": items, "ttl_sec": ttl_sec, "batch_id": now_epoch_ms() });
             if let Ok(mut g) = state.annotations.lock() {
@@ -231,7 +663,7 @@ pub fn execute_agent_tool(
             (json!({ "ok": true, "count": count }), None)
         }
         "list_windows" => {
-            let items: Vec<Value> = list_windows(12)
+            let items: Vec<Value> = list_windows(16)
                 .into_iter()
                 .map(|w| json!({ "hwnd": w.hwnd, "title": memory::truncate_chars(&w.title, 72) }))
                 .collect();
@@ -245,10 +677,80 @@ pub fn execute_agent_tool(
                         "koko://action-ripple",
                         json!({ "kind": "focus", "nx": 500, "ny": 500, "label": format!("Focused {}", memory::truncate_chars(&win.title, 28)) }),
                     );
-                    (json!({ "ok": true, "window": win.title }), None)
+                    attach_post_action(json!({ "ok": true, "window": win.title }))
                 }
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
+        }
+        "control_window" => {
+            if !allow_actions {
+                return (json!({ "ok": false, "error": "Screen actions are disabled by the user." }), None);
+            }
+            let action = args["action"].as_str().unwrap_or("focus");
+            let query = args["query"].as_str();
+            match control_window(action, query) {
+                Ok(win) => {
+                    state.emit_event(
+                        "koko://action",
+                        json!({ "label": format!("{} {}", action, memory::truncate_chars(&win.title, 28)) }),
+                    );
+                    attach_post_action(json!({ "ok": true, "action": action, "window": win.title }))
+                }
+                Err(e) => (json!({ "ok": false, "error": e }), None),
+            }
+        }
+        "interact_ui" => {
+            if !allow_actions {
+                return (json!({ "ok": false, "error": "Screen actions are disabled by the user." }), None);
+            }
+            let target = args["target"].as_str().unwrap_or("");
+            let role = args["role"].as_str();
+            let window = args["window"].as_str();
+            let action = args["action"].as_str().unwrap_or("click");
+            let value = args["value"].as_str();
+            let press_enter = args["press_enter"].as_bool().unwrap_or(false);
+
+            pause_clickthrough(state, 320);
+            match crate::uia::interact_element(target, role, window, action, value, press_enter) {
+                Ok(el) => {
+                    let active_title = active_window().map(|w| w.title).unwrap_or_default();
+                    memory::record_ui_success(&active_title, &el.role, &el.name, el.nx, el.ny);
+                    state.emit_event(
+                        "koko://action-ripple",
+                        json!({ "kind": action, "nx": el.nx, "ny": el.ny, "label": format!("{} {}", action, memory::truncate_chars(&el.name, 24)) }),
+                    );
+                    attach_post_action(json!({ "ok": true, "element": el }))
+                }
+                Err(e) => (json!({ "ok": false, "error": e }), None),
+            }
+        }
+        "run_cli" => {
+            if !allow_actions {
+                return (json!({ "ok": false, "error": "Screen actions are disabled by the user." }), None);
+            }
+            let command = args["command"].as_str().unwrap_or("");
+            let cwd = args["cwd"].as_str();
+            state.emit_event(
+                "koko://action",
+                json!({ "label": format!("CLI: {}", memory::truncate_chars(command, 32)) }),
+            );
+            (run_cli_sync(command, cwd), None)
+        }
+        "remember_fact" => {
+            let fact = args["fact"].as_str().unwrap_or("");
+            let category = args["category"].as_str().unwrap_or("note");
+            if fact.trim().is_empty() {
+                return (json!({ "ok": false, "error": "fact is empty" }), None);
+            }
+            match memory::remember_fact(fact, category) {
+                Ok(item) => (json!({ "ok": true, "fact": item }), None),
+                Err(e) => (json!({ "ok": false, "error": e }), None),
+            }
+        }
+        "recall_memory" => {
+            let query = args["query"].as_str().unwrap_or("");
+            let limit = args["limit"].as_u64().unwrap_or(8) as usize;
+            (json!({ "ok": true, "results": memory::recall_query(query, limit) }), None)
         }
         "click_at" => {
             if !allow_actions {
@@ -278,7 +780,7 @@ pub fn execute_agent_tool(
                 InputAction::Click { x: px, y: py }
             };
             match perform_input(&act) {
-                Ok(detail) => (json!({ "ok": true, "detail": detail, "px": px, "py": py }), None),
+                Ok(detail) => attach_post_action(json!({ "ok": true, "detail": detail, "px": px, "py": py })),
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
         }
@@ -293,7 +795,7 @@ pub fn execute_agent_tool(
                 json!({ "kind": "type", "nx": 500, "ny": 500, "label": format!("Typing \"{preview}\"") }),
             );
             match perform_input(&InputAction::TypeText { text: text.to_string() }) {
-                Ok(detail) => (json!({ "ok": true, "detail": detail }), None),
+                Ok(detail) => attach_post_action(json!({ "ok": true, "detail": detail })),
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
         }
@@ -314,7 +816,7 @@ pub fn execute_agent_tool(
                 json!({ "kind": "hotkey", "nx": 500, "ny": 500, "label": format!("Pressing {label}") }),
             );
             match perform_input(&InputAction::Hotkey { keys }) {
-                Ok(detail) => (json!({ "ok": true, "detail": detail }), None),
+                Ok(detail) => attach_post_action(json!({ "ok": true, "detail": detail })),
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
         }
@@ -344,7 +846,7 @@ pub fn execute_agent_tool(
                         "koko://action-ripple",
                         json!({ "kind": "open", "nx": 500, "ny": 500, "label": format!("Opening {}", memory::truncate_chars(&opened, 28)) }),
                     );
-                    (json!({ "ok": true, "opened": opened }), None)
+                    attach_post_action(json!({ "ok": true, "opened": opened }))
                 }
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
@@ -429,7 +931,7 @@ pub fn normalize_deck(raw: Value) -> Value {
 
         let kind = match raw_kind.as_str() {
             "takeaway" | "summary" | "note" | "card" | "key_takeaway" => "takeaway",
-            "diagram" | "flow" | "timeline" | "bars" | "chart" => "diagram",
+            "diagram" | "flow" | "graph" | "timeline" | "bars" | "chart" => "diagram",
             "table" | "comparison" => "table",
             "formula" | "math" | "calc" => "formula",
             "code_diff" | "diff" | "code" => "code_diff",
@@ -476,7 +978,7 @@ pub fn normalize_deck(raw: Value) -> Value {
             c
         };
 
-        let normalized = match kind {
+        let mut normalized = match kind {
             "diagram" => {
                 let variant = match obj
                     .get("variant")
@@ -487,6 +989,7 @@ pub fn normalize_deck(raw: Value) -> Value {
                 {
                     "timeline" => "timeline",
                     "bars" | "chart" => "bars",
+                    "graph" => "graph",
                     "annotated" => "annotated",
                     _ => "flow",
                 };
@@ -657,6 +1160,13 @@ pub fn normalize_deck(raw: Value) -> Value {
             }
             _ => make_takeaway(),
         };
+        if let (Some(ax), Some(ay)) = (
+            obj.get("anchor_x").and_then(|v| v.as_f64()),
+            obj.get("anchor_y").and_then(|v| v.as_f64()),
+        ) {
+            normalized["anchor_x"] = json!(ax.clamp(0.0, 1000.0));
+            normalized["anchor_y"] = json!(ay.clamp(0.0, 1000.0));
+        }
         cards.push(normalized);
     }
 
@@ -689,11 +1199,11 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
     let mut decls = vec![
         add_behavior(json!({
             "name": "inspect_screen",
-            "description": "Capture current screen image and active window title before clicking or answering."
+            "description": "Capture current screen image, open windows, and native UI Automation controls before clicking or answering."
         })),
         add_behavior(json!({
             "name": "show_visual",
-            "description": "Show 1-3 crisp corner descriptor cards on the Koko overlay while explaining.",
+            "description": "Show 1-3 crisp smart cards on the Koko overlay while explaining. Set anchor_x/anchor_y (0..1000) to place a card beside the relevant screen region.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -708,7 +1218,9 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
                                 "title": { "type": "STRING" },
                                 "body": { "type": "STRING", "description": "Takeaway text (newline bullets allowed with '- ')" },
                                 "accent": { "type": "STRING", "description": "Short highlight pill e.g. '+142% jump'" },
-                                "variant": { "type": "STRING", "enum": ["flow", "timeline", "bars"] },
+                                "anchor_x": { "type": "NUMBER", "description": "Optional 0..1000 screen X to place card nearby" },
+                                "anchor_y": { "type": "NUMBER", "description": "Optional 0..1000 screen Y to place card nearby" },
+                                "variant": { "type": "STRING", "enum": ["flow", "graph", "timeline", "bars"] },
                                 "nodes": {
                                     "type": "ARRAY",
                                     "items": {
@@ -772,7 +1284,7 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
         })),
         add_behavior(json!({
             "name": "annotate_screen",
-            "description": "Draw live arrows, circles, boxes, or numbered pins on top of the screen (0..1000 coords).",
+            "description": "Draw crisp live SVG arrows, curved callout plaques with explanations, floating on-screen text notes, circles, boxes, or numbered pins on top of the screen (0..1000 coords). Pass optional `target` label to snap straight onto a native UI control.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -781,17 +1293,19 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
                         "items": {
                             "type": "OBJECT",
                             "properties": {
-                                "kind": { "type": "STRING", "enum": ["arrow", "circle", "box", "pin"] },
-                                "x": { "type": "NUMBER" },
-                                "y": { "type": "NUMBER" },
-                                "x2": { "type": "NUMBER" },
-                                "y2": { "type": "NUMBER" },
+                                "kind": { "type": "STRING", "enum": ["callout", "arrow", "text", "circle", "box", "pin"] },
+                                "x": { "type": "NUMBER", "description": "0..1000 target X (or arrow tail X if x2/y2 given)" },
+                                "y": { "type": "NUMBER", "description": "0..1000 target Y (or arrow tail Y if x2/y2 given)" },
+                                "x2": { "type": "NUMBER", "description": "Optional arrow tip X (0..1000)" },
+                                "y2": { "type": "NUMBER", "description": "Optional arrow tip Y (0..1000)" },
                                 "w": { "type": "NUMBER" },
                                 "h": { "type": "NUMBER" },
                                 "r": { "type": "NUMBER" },
-                                "label": { "type": "STRING" }
+                                "title": { "type": "STRING", "description": "Short bold heading for callout/text plaques" },
+                                "label": { "type": "STRING", "description": "Explanation or label text (wrapped cleanly)" },
+                                "target": { "type": "STRING", "description": "Optional native UI control name to snap coordinates to" }
                             },
-                            "required": ["kind", "x", "y"]
+                            "required": ["kind"]
                         }
                     },
                     "ttl_sec": { "type": "INTEGER" }
@@ -800,12 +1314,36 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
             }
         })),
         add_behavior(json!({
+            "name": "remember_fact",
+            "description": "Save a lasting fact, preference, workflow, or folder path to Koko's 100% local brain on this PC.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "fact": { "type": "STRING" },
+                    "category": { "type": "STRING", "enum": ["preference", "workflow", "project", "identity", "note"] }
+                },
+                "required": ["fact"]
+            }
+        })),
+        add_behavior(json!({
+            "name": "recall_memory",
+            "description": "Search Koko's local brain facts, learned app playbooks, and recent 30-day history.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": { "type": "STRING" },
+                    "limit": { "type": "INTEGER" }
+                },
+                "required": ["query"]
+            }
+        })),
+        add_behavior(json!({
             "name": "list_windows",
             "description": "List open desktop windows."
         })),
         add_behavior(json!({
             "name": "focus_window",
-            "description": "Bring a window matching title substring to front.",
+            "description": "Bring a window matching title substring or app alias to front.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": { "query": { "type": "STRING" } },
@@ -817,8 +1355,48 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
     if allow_actions {
         decls.extend([
             add_behavior(json!({
+                "name": "control_window",
+                "description": "Control an open window reliably via native Win32 APIs (focus, minimize, maximize, restore, close, snap_left, snap_right, minimize_all). Omit query to target the active window.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": { "type": "STRING", "enum": ["focus", "minimize", "maximize", "restore", "close", "snap_left", "snap_right", "minimize_all"] },
+                        "query": { "type": "STRING" }
+                    },
+                    "required": ["action"]
+                }
+            })),
+            add_behavior(json!({
+                "name": "interact_ui",
+                "description": "Click, double-click, right-click, or set text on a named native UI control using Windows UI Automation (much more accurate than guessing pixels).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "target": { "type": "STRING", "description": "Visible control label e.g. 'Save', 'Address and search bar', 'Send'" },
+                        "role": { "type": "STRING", "enum": ["button", "input", "tab", "menu", "link", "combo", "check", "item"] },
+                        "window": { "type": "STRING", "description": "Optional window title/alias to focus first" },
+                        "action": { "type": "STRING", "enum": ["click", "double_click", "right_click", "set_value"] },
+                        "value": { "type": "STRING", "description": "Text to type when action is set_value" },
+                        "press_enter": { "type": "BOOLEAN" }
+                    },
+                    "required": ["target"]
+                }
+            })),
+            add_behavior(json!({
+                "name": "run_cli",
+                "description": "Run a fast non-interactive PowerShell command (12s timeout, hidden window) to inspect/manage files, processes, apps, git, math, or system state.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "command": { "type": "STRING" },
+                        "cwd": { "type": "STRING" }
+                    },
+                    "required": ["command"]
+                }
+            })),
+            add_behavior(json!({
                 "name": "click_at",
-                "description": "Click screen at normalized 0..1000 coordinates (top-left 0,0; bottom-right 1000,1000).",
+                "description": "Fallback coordinate click at normalized 0..1000 coordinates when interact_ui cannot find the target.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -842,7 +1420,7 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
             })),
             add_behavior(json!({
                 "name": "press_hotkey",
-                "description": "Press key combo like [\"ctrl\",\"l\"] or [\"enter\"] or [\"alt\",\"tab\"].",
+                "description": "Press key combo like [\"ctrl\",\"l\"], [\"win\",\"e\"], [\"alt\",\"tab\"], or media keys (volume_up, media_play_pause).",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": { "keys": { "type": "ARRAY", "items": { "type": "STRING" } } },
@@ -860,7 +1438,7 @@ pub fn agent_tool_declarations(allow_actions: bool, blocking_flag: bool) -> Vec<
             })),
             add_behavior(json!({
                 "name": "open_app_or_url",
-                "description": "Open an http(s) URL or safe Windows app name (notepad, calc, code, chrome).",
+                "description": "Open any website, bare domain, Windows Settings page ('Bluetooth settings'), folder ('Downloads'), or installed app ('VS Code', 'Chrome', 'Terminal').",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": { "target": { "type": "STRING" } },
@@ -947,16 +1525,188 @@ fn win_list_windows(limit: usize) -> Vec<WindowInfo> {
 
 #[cfg(windows)]
 fn win_focus_window(hwnd_val: u64) -> Result<(), String> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE};
+    use windows::Win32::Foundation::{BOOL, HWND};
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
     let hwnd = HWND(hwnd_val as *mut _);
     unsafe {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        if !SetForegroundWindow(hwnd).as_bool() {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        let tgt_tid = GetWindowThreadProcessId(hwnd, None);
+        if fg_tid != 0 && fg_tid != cur_tid {
+            let _ = AttachThreadInput(cur_tid, fg_tid, BOOL(1));
+        }
+        if tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid {
+            let _ = AttachThreadInput(cur_tid, tgt_tid, BOOL(1));
+        }
+        let _ = BringWindowToTop(hwnd);
+        let mut ok = SetForegroundWindow(hwnd).as_bool();
+        if tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid {
+            let _ = AttachThreadInput(cur_tid, tgt_tid, BOOL(0));
+        }
+        if fg_tid != 0 && fg_tid != cur_tid {
+            let _ = AttachThreadInput(cur_tid, fg_tid, BOOL(0));
+        }
+        if !ok {
+            // Standard Alt tap trick unlocks foreground focus transfer on Windows 10/11
+            let tap = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0x12), ..Default::default() } },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0x12), dwFlags: KEYEVENTF_KEYUP, ..Default::default() },
+                    },
+                },
+            ];
+            SendInput(&tap, std::mem::size_of::<INPUT>() as i32);
+            let _ = BringWindowToTop(hwnd);
+            ok = SetForegroundWindow(hwnd).as_bool();
+        }
+        if !ok {
             return Err("Windows denied SetForegroundWindow".into());
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn win_control_window(hwnd_val: u64, action: &str) -> Result<(), String> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, SetWindowPos, ShowWindow, SystemParametersInfoW, SPI_GETWORKAREA,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+    };
+
+    let hwnd = HWND(hwnd_val as *mut _);
+    unsafe {
+        match action {
+            "focus" => return win_focus_window(hwnd_val),
+            "minimize" => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            "maximize" => {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = win_focus_window(hwnd_val);
+            }
+            "restore" => {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = win_focus_window(hwnd_val);
+            }
+            "close" => {
+                PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0))
+                    .map_err(|e| format!("PostMessageW(WM_CLOSE) failed: {e}"))?;
+            }
+            "snap_left" | "snap_right" => {
+                let mut wa = RECT::default();
+                let ok = SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    Some(&mut wa as *mut _ as *mut c_void),
+                    Default::default(),
+                )
+                .is_ok();
+                let (wx, wy, ww, wh) = if ok {
+                    (wa.left, wa.top, (wa.right - wa.left).max(640), (wa.bottom - wa.top).max(480))
+                } else {
+                    let (sw, sh) = screen_size();
+                    (0, 0, sw, sh)
+                };
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let half_w = ww / 2;
+                let x = if action == "snap_left" { wx } else { wx + half_w };
+                let _ = SetWindowPos(hwnd, HWND::default(), x, wy, half_w, wh, SWP_NOZORDER | SWP_SHOWWINDOW);
+                let _ = win_focus_window(hwnd_val);
+            }
+            _ => return Err(format!("Unsupported window action: {action}")),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn win_minimize_all() -> Result<(), String> {
+    win_perform_input(&InputAction::Hotkey {
+        keys: vec!["win".into(), "d".into()],
+    })
+    .map(|_| ())
+}
+
+#[cfg(windows)]
+fn win_find_installed_app(query_lower: &str) -> Option<String> {
+    fn search_dir(dir: &std::path::Path, query: &str, depth: u8, best: &mut Option<(i32, String)>) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                search_dir(&path, query, depth - 1, best);
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext != "lnk" && ext != "exe" {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if stem.is_empty() || stem.contains("uninstall") {
+                continue;
+            }
+            let score = if stem == query {
+                100
+            } else if stem.starts_with(query) {
+                80
+            } else if stem.contains(query) {
+                55
+            } else {
+                0
+            };
+            if score > 0 {
+                let adj = score + if ext == "lnk" { 5 } else { 0 };
+                if best.as_ref().map(|(bs, _)| adj > *bs).unwrap_or(true) {
+                    *best = Some((adj, path.to_string_lossy().to_string()));
+                }
+            }
+        }
+    }
+
+    let mut roots = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(std::path::PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Some(progdata) = std::env::var_os("PROGRAMDATA") {
+        roots.push(std::path::PathBuf::from(progdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(std::path::PathBuf::from(local).join("Programs"));
+    }
+    let mut best = None;
+    for r in roots {
+        search_dir(&r, query_lower, 3, &mut best);
+    }
+    best.map(|(_, p)| p)
 }
 
 #[cfg(windows)]
@@ -1031,13 +1781,15 @@ fn win_perform_input(action: &InputAction) -> Result<String, String> {
                         "ctrl" | "control" => 0x11u16,
                         "shift" => 0x10u16,
                         "alt" => 0x12u16,
-                        "win" | "meta" => 0x5Bu16,
+                        "win" | "meta" | "super" => 0x5Bu16,
                         "enter" | "return" => 0x0Du16,
                         "esc" | "escape" => 0x1Bu16,
                         "tab" => 0x09u16,
                         "space" => 0x20u16,
                         "backspace" => 0x08u16,
                         "delete" | "del" => 0x2Eu16,
+                        "insert" | "ins" => 0x2Du16,
+                        "printscreen" | "prtsc" => 0x2Cu16,
                         "left" => 0x25u16,
                         "up" => 0x26u16,
                         "right" => 0x27u16,
@@ -1046,6 +1798,23 @@ fn win_perform_input(action: &InputAction) -> Result<String, String> {
                         "end" => 0x23u16,
                         "pageup" => 0x21u16,
                         "pagedown" => 0x22u16,
+                        "volume_mute" | "mute" => 0xADu16,
+                        "volume_down" | "vol_down" => 0xAEu16,
+                        "volume_up" | "vol_up" => 0xAFu16,
+                        "media_next" => 0xB0u16,
+                        "media_prev" => 0xB1u16,
+                        "media_play_pause" | "play_pause" => 0xB3u16,
+                        "." | "period" => 0xBEu16,
+                        "," | "comma" => 0xBCu16,
+                        "/" | "slash" => 0xBFu16,
+                        "-" | "minus" => 0xBDu16,
+                        "=" | "equal" => 0xBBu16,
+                        "[" => 0xDBu16,
+                        "]" => 0xDDu16,
+                        "\\" => 0xDCu16,
+                        ";" => 0xBAu16,
+                        "'" => 0xDEu16,
+                        "`" => 0xC0u16,
                         "f1" => 0x70u16, "f2" => 0x71u16, "f3" => 0x72u16, "f4" => 0x73u16,
                         "f5" => 0x74u16, "f6" => 0x75u16, "f7" => 0x76u16, "f8" => 0x77u16,
                         "f9" => 0x78u16, "f10" => 0x79u16, "f11" => 0x7Au16, "f12" => 0x7Bu16,
@@ -1409,5 +2178,129 @@ mod tests {
             "cards": [{ "title": "Parallel", "before": "for (x of xs) await f(x)", "after": "await Promise.all(xs.map(f))" }]
         }));
         assert_eq!(d5["cards"][0]["kind"], "code_diff");
+
+        // 6. Preserves graph variant and anchor_x/anchor_y
+        let d6 = normalize_deck(json!({
+            "topic": "Architecture",
+            "cards": [{
+                "kind": "diagram",
+                "variant": "graph",
+                "title": "Pipeline",
+                "anchor_x": 320,
+                "anchor_y": 280,
+                "nodes": [{ "id": "a", "label": "In" }, { "id": "b", "label": "Out", "highlight": true }]
+            }]
+        }));
+        assert_eq!(d6["cards"][0]["variant"], "graph");
+        assert_eq!(d6["cards"][0]["anchor_x"].as_f64(), Some(320.0));
+        assert_eq!(d6["cards"][0]["anchor_y"].as_f64(), Some(280.0));
+    }
+
+    #[test]
+    fn cli_safety_blocks_destructive_and_secret_paths() {
+        assert!(is_safe_cli_command("Format-Volume -DriveLetter C").is_err());
+        assert!(is_safe_cli_command("diskpart").is_err());
+        assert!(is_safe_cli_command("rm -rf /").is_err());
+        assert!(is_safe_cli_command("Remove-Item C:\\Windows\\System32\\foo").is_err());
+        assert!(is_safe_cli_command("cat /opt/antigravity/tokens/github").is_err());
+        assert!(is_safe_cli_command("Get-Process").is_ok());
+        assert!(is_safe_cli_command("dir").is_ok());
+    }
+
+    #[test]
+    fn resolve_open_target_handles_domains_settings_aliases_and_blocks_chains() {
+        assert_eq!(resolve_open_target("youtube.com").unwrap(), "https://youtube.com");
+        assert_eq!(
+            resolve_open_target("https://example.com/a?b=1&c=2").unwrap(),
+            "https://example.com/a?b=1&c=2"
+        );
+        assert_eq!(resolve_open_target("bluetooth settings").unwrap(), "ms-settings:bluetooth");
+        assert_eq!(resolve_open_target("vscode").unwrap(), "code");
+        assert!(resolve_open_target("notepad & calc").is_err());
+        assert!(resolve_open_target("calc; whoami").is_err());
+    }
+
+    #[test]
+    fn normalize_annotations_maps_kinds_generates_arrow_tail_and_snaps_uia() {
+        let items = normalize_annotations(vec![
+            json!({ "kind": "note", "x": 300, "y": 240, "text": "Reads from local cache" }),
+            json!({ "kind": "pointer", "target": "Save", "title": "Save", "label": "Click here to save changes" }),
+            json!({ "kind": "arrow", "x": 800, "y": 180, "label": "Menu" }),
+        ]);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["kind"], "text");
+        assert_eq!(items[1]["kind"], "callout");
+        // Mock UIA "Save" element is centered at (860, 120)
+        assert_eq!(items[1]["x"], 860.0);
+        assert_eq!(items[1]["y"], 120.0);
+        // Arrow omitting x2/y2 treats supplied (x, y) as tip and generates a distinct tail
+        // (since tip_y = 180 < 240, tail moves down to y = 275 so it doesn't clip off-screen top)
+        assert_eq!(items[2]["kind"], "arrow");
+        assert_eq!(items[2]["x2"], 800.0);
+        assert_eq!(items[2]["y2"], 180.0);
+        assert!(items[2]["x"].as_f64().unwrap() < 800.0);
+        assert!(items[2]["y"].as_f64().unwrap() > 180.0);
+    }
+
+    #[test]
+    fn execute_agent_tool_supports_v24_desktop_cli_and_memory_tools() {
+        let state = AppState::new("tok".into());
+        let (cw_blocked, _) = execute_agent_tool(
+            &state,
+            "control_window",
+            &json!({ "action": "minimize", "window": "vscode" }),
+            false,
+        );
+        assert_eq!(cw_blocked["ok"], false);
+
+        let (cw_ok, _) = execute_agent_tool(
+            &state,
+            "control_window",
+            &json!({ "action": "minimize", "window": "vscode" }),
+            true,
+        );
+        assert_eq!(cw_ok["ok"], true);
+
+        let (ui_ok, _) = execute_agent_tool(
+            &state,
+            "interact_ui",
+            &json!({ "target": "Save", "action": "click" }),
+            true,
+        );
+        assert_eq!(ui_ok["ok"], true);
+        assert_eq!(ui_ok["element"]["name"], "Save");
+
+        let (cli_ok, _) = execute_agent_tool(
+            &state,
+            "run_cli",
+            &json!({ "command": "echo koko_v24_ok" }),
+            true,
+        );
+        assert_eq!(cli_ok["ok"], true);
+        assert!(cli_ok["stdout"].as_str().unwrap_or("").contains("koko_v24_ok"));
+
+        let (cli_blocked, _) = execute_agent_tool(
+            &state,
+            "run_cli",
+            &json!({ "command": "diskpart" }),
+            true,
+        );
+        assert_eq!(cli_blocked["ok"], false);
+
+        let (rem, _) = execute_agent_tool(
+            &state,
+            "remember_fact",
+            &json!({ "fact": "Prefers concise summaries", "category": "preference" }),
+            false,
+        );
+        assert_eq!(rem["ok"], true);
+
+        let (rec, _) = execute_agent_tool(
+            &state,
+            "recall_memory",
+            &json!({ "query": "concise" }),
+            false,
+        );
+        assert_eq!(rec["ok"], true);
     }
 }

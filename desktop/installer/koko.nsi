@@ -1,4 +1,4 @@
-; koko v2.3.0 — Modern Windows User-Level Installer (NSIS Unicode / LZMA)
+; koko v2.4.0 — Modern Windows User-Level Installer (NSIS Unicode / LZMA)
 ; Built cross-platform on Linux with makensis v3.09
 
 Unicode true
@@ -9,7 +9,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !define APP_NAME "koko"
-!define APP_VERSION "2.3.2"
+!define APP_VERSION "2.4.0"
 !define APP_PUBLISHER "koko"
 !define APP_EXE "koko.exe"
 !define DIST_DIR "/home/antigravity/koko/dist-windows"

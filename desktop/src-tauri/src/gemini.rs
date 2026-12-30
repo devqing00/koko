@@ -21,11 +21,18 @@ Card kinds (pick what communicates fastest; avoid walls of text):
 
 If math/numbers/units need calculation, run code execution first and set checked_by_code:true. Otherwise omit fluff and keep every field tight."#;
 
-const AGENT_SYSTEM_PROMPT: &str = r#"You are koko, a live Windows screen agent.
-You see the user's screen and can act directly using your tools.
+const AGENT_SYSTEM_PROMPT: &str = r#"You are koko, a fast, sharp Windows desktop agent.
+You see the user's screen AND native UI Automation controls (`ui_elements`).
 Coordinates for click_at/move_koko/annotate_screen are normalized 0..1000 (top-left=0,0, bottom-right=1000,1000).
-Act efficiently in minimal steps, call inspect_screen if you need a fresh view after an action, call annotate_screen to point directly at UI buttons/bugs/clauses with arrows, circles, or numbered pins, and call show_visual when a diagram/table/summary helps.
-Reply concisely in plain text describing what you did."#;
+Act accurately on the first try:
+- Use `control_window` for minimize/maximize/restore/close/snap/focus.
+- Prefer `interact_ui` (exact native button/input/tab/menu name) over blind `click_at`.
+- Use `open_app_or_url` for apps, folders, Windows Settings pages, or websites.
+- Use `run_cli` (PowerShell) for file, process, build, system, or CLI tasks.
+- Every action returns `post_action` (active_window + ui_elements + fresh screenshot) — verify it worked!
+- For "where is / show me / explain on screen", use `annotate_screen` with `callout` (curved SVG arrow + wrapped explanation), `arrow` (set `target` or `x,y`), `text` (floating on-screen note), `box`, `circle`, or `pin`.
+- Use `show_visual` with optional `anchor_x`/`anchor_y` to place smart cards beside the target area; use `remember_fact` / `recall_memory` for local memory.
+Reply concisely in plain text describing what you verified."#;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AskRequest {
@@ -48,14 +55,16 @@ pub struct AskResponse {
     pub cost_usd: f64,
 }
 
-/// Detects direct desktop commands so Koko switches cleanly to the multi-step tool loop.
+/// Detects direct desktop, window, spatial annotation, memory, or CLI commands so Koko switches cleanly to the multi-step tool loop.
 pub fn should_act_on_screen(prompt: &str) -> bool {
     let p = format!("{} ", prompt.trim().to_ascii_lowercase());
     let triggers = [
         "click ", "double click ", "right click ", "open ", "launch ", "type ", "press ",
         "scroll ", "switch to ", "focus ", "go to ", "navigate ", "search for ",
-        "close ", "play ", "pause ", "fill ", "submit ", "minimize ", "maximize ",
-        "copy ", "paste ", "run ", "move to ", "point at ",
+        "close ", "play ", "pause ", "fill ", "submit ", "minimize", "maximize", "restore ",
+        "snap ", "copy ", "paste ", "run ", "move to ", "point at ", "point to ",
+        "where is ", "show me where ", "arrow ", "highlight ", "annotate ",
+        "terminal", "powershell", "cli ", "kill ", "remember that ", "recall ",
     ];
     triggers.iter().any(|t| p.starts_with(t) || p.contains(&format!(" {t}")))
 }
@@ -110,8 +119,14 @@ pub fn build_model_chain(preferred: &str) -> Vec<String> {
     chain
 }
 
+fn unsupported_models() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 /// Posts a generateContent request across a fallback chain with retry backoff on transient HTTP/network errors.
-/// Immediately aborts on 401/403 (bad key); skips to the next model on 400/404 (unsupported model/schema).
+/// Immediately aborts on 401/403 (bad key); caches 404/unsupported models so later turns skip wasted roundtrips.
 async fn post_gemini_with_fallback(
     api_key: &str,
     chain: &[String],
@@ -120,9 +135,19 @@ async fn post_gemini_with_fallback(
     if chain.is_empty() {
         return Err("No Gemini models configured".into());
     }
+    let active_chain: Vec<String> = {
+        let skipped = unsupported_models().lock().ok();
+        let filtered: Vec<String> = chain
+            .iter()
+            .filter(|m| skipped.as_ref().map(|s| !s.contains(*m)).unwrap_or(true))
+            .cloned()
+            .collect();
+        if filtered.is_empty() { chain.to_vec() } else { filtered }
+    };
+
     let client = http_client();
     let mut last_err = String::from("Gemini unavailable");
-    'models: for (mi, m) in chain.iter().enumerate() {
+    'models: for (mi, m) in active_chain.iter().enumerate() {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
         );
@@ -159,6 +184,16 @@ async fn post_gemini_with_fallback(
             if matches!(code, 401 | 403) {
                 crate::log::err("gemini", &last_err);
                 break 'models;
+            }
+            let msg_l = msg.to_ascii_lowercase();
+            if code == 404
+                || (code == 400 && (msg_l.contains("not found") || msg_l.contains("not supported")))
+            {
+                if let Ok(mut set) = unsupported_models().lock() {
+                    set.insert(m.clone());
+                }
+                crate::log::warn("gemini", &format!("Cached unsupported model {m}: {last_err}"));
+                continue 'models;
             }
             let transient = matches!(code, 429 | 500 | 502 | 503 | 504);
             if !transient {
@@ -214,7 +249,10 @@ pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) ->
         Some(b64) => Some(b64),
         None => capture::capture_screen_compact(None, 1024, 72).ok().map(|e| e.base64_jpeg),
     };
-    let active_title = system_ctl::active_window().map(|w| w.title).unwrap_or_default();
+    let active_win = system_ctl::active_window();
+    let active_title = active_win.as_ref().map(|w| w.title.clone()).unwrap_or_default();
+    let ui_elements = crate::uia::snapshot_window_elements(active_win.as_ref().map(|w| w.hwnd), 32);
+    let brain_ctx = memory::relevant_brain_context(&active_title, &req.prompt);
 
     let mut first_parts = Vec::new();
     if let Some(b64) = initial_img {
@@ -222,9 +260,16 @@ pub async fn run_agent_turn(state: &AppState, api_key: &str, req: AskRequest) ->
             "inline_data": { "mime_type": "image/jpeg", "data": b64 }
         }));
     }
-    first_parts.push(json!({
-        "text": format!("Active window: {active_title}\nUser command: {}", req.prompt)
-    }));
+    let ui_json = serde_json::to_string(&ui_elements).unwrap_or_else(|_| "[]".into());
+    let prompt_block = if brain_ctx.is_empty() {
+        format!("Active window: {active_title}\nUI elements: {ui_json}\nUser command: {}", req.prompt)
+    } else {
+        format!(
+            "Active window: {active_title}\nUI elements: {ui_json}\nLocal memory:\n{brain_ctx}\nUser command: {}",
+            req.prompt
+        )
+    };
+    first_parts.push(json!({ "text": prompt_block }));
 
     let mut contents = vec![json!({ "role": "user", "parts": first_parts })];
     let tools = json!([{ "functionDeclarations": system_ctl::agent_tool_declarations(allow_actions, false) }]);
@@ -409,6 +454,8 @@ pub async fn ask_visual(state: &AppState, api_key: &str, req: AskRequest) -> Res
 
     let model = pick_model(&tier, needs_code, req.force_model.as_deref());
     let ctx = memory::compact_context(4, 140);
+    let active_title = system_ctl::active_window().map(|w| w.title).unwrap_or_default();
+    let brain_ctx = memory::relevant_brain_context(&active_title, &req.prompt);
 
     let mut parts = Vec::new();
     if let Some(b64) = &req.image_base64 {
@@ -422,11 +469,15 @@ pub async fn ask_visual(state: &AppState, api_key: &str, req: AskRequest) -> Res
         }
     }
 
-    let prompt_text = if ctx.is_empty() {
-        req.prompt.clone()
-    } else {
-        format!("Recent:\n{ctx}\n\nRequest: {}", req.prompt)
-    };
+    let mut prompt_sections = Vec::new();
+    if !brain_ctx.is_empty() {
+        prompt_sections.push(format!("Local memory:\n{brain_ctx}"));
+    }
+    if !ctx.is_empty() {
+        prompt_sections.push(format!("Recent:\n{ctx}"));
+    }
+    prompt_sections.push(format!("Request: {}", req.prompt));
+    let prompt_text = prompt_sections.join("\n\n");
     parts.push(json!({ "text": prompt_text }));
 
     let mut body = json!({
@@ -464,7 +515,7 @@ pub async fn ask_visual(state: &AppState, api_key: &str, req: AskRequest) -> Res
         }
     }
 
-    let mut deck = extract_json_object(&text_buf)?;
+    let mut deck = system_ctl::normalize_deck(extract_json_object(&text_buf)?);
     if let Some(obj) = deck.as_object_mut() {
         obj.entry("id").or_insert_with(|| json!(uuid::Uuid::new_v4().to_string()));
         obj.insert("source".into(), json!("gemini"));

@@ -111,6 +111,8 @@ pub struct AppSettings {
     pub voice_name: String, // "Kore" | "Puck" | "Leda" | "Charon" | "Aoede" | "Zephyr"
     #[serde(default = "default_budget")]
     pub daily_budget_usd: f64,
+    #[serde(default)]
+    pub budget_v24_migrated: bool,
     #[serde(default = "default_true")]
     pub allow_mcp_control: bool,
     #[serde(default)]
@@ -130,7 +132,7 @@ pub struct AppSettings {
 fn default_backend() -> String { "auto".into() }
 fn default_mode() -> String { "silent".into() }
 fn default_voice() -> String { "Kore".into() }
-fn default_budget() -> f64 { 1.00 }
+fn default_budget() -> f64 { 15.00 }
 fn default_true() -> bool { true }
 fn default_shortcut() -> String { "Ctrl+Alt+K".into() }
 fn default_credit_pool() -> f64 { 80.0 }
@@ -150,6 +152,7 @@ impl Default for AppSettings {
             default_mode: default_mode(),
             voice_name: default_voice(),
             daily_budget_usd: default_budget(),
+            budget_v24_migrated: true,
             allow_mcp_control: true,
             allow_mcp_input: false,
             allow_agent_actions: true,
@@ -164,11 +167,26 @@ impl Default for AppSettings {
 impl AppSettings {
     fn path() -> PathBuf { data_dir().join("settings.json") }
 
+    pub fn migrate_v24(settings: &mut Self) -> bool {
+        if !settings.budget_v24_migrated {
+            if settings.daily_budget_usd > 0.0 && settings.daily_budget_usd <= 1.05 {
+                settings.daily_budget_usd = 15.0;
+            }
+            settings.budget_v24_migrated = true;
+            return true;
+        }
+        false
+    }
+
     pub fn load() -> Self {
-        fs::read_to_string(Self::path())
+        let mut settings: Self = fs::read_to_string(Self::path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if Self::migrate_v24(&mut settings) {
+            let _ = settings.save();
+        }
+        settings
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -384,6 +402,8 @@ pub struct LastCapture {
     pub dhash: String,
     pub dominant_luma: f32,
     pub crop_rect: Option<HitRect>,
+    #[serde(default)]
+    pub captured_at_ms: u64,
 }
 
 pub fn now_epoch_ms() -> u64 {
@@ -490,5 +510,24 @@ mod tests {
         let mut cache = VisualCache::default();
         cache.insert(k1.clone(), serde_json::json!({"topic": "Test"}));
         assert_eq!(cache.get(&k1).unwrap()["topic"], "Test");
+    }
+
+    #[test]
+    fn migrate_v24_upgrades_legacy_cap_only() {
+        let mut legacy: AppSettings =
+            serde_json::from_str(r#"{"daily_budget_usd":1.0}"#).unwrap();
+        assert!(!legacy.budget_v24_migrated);
+        assert!(AppSettings::migrate_v24(&mut legacy));
+        assert!((legacy.daily_budget_usd - 15.0).abs() < 1e-6);
+        assert!(legacy.budget_v24_migrated);
+
+        // Second run is a no-op
+        assert!(!AppSettings::migrate_v24(&mut legacy));
+
+        // Unlimited (0.0) and custom higher caps stay untouched
+        let mut unlimited: AppSettings =
+            serde_json::from_str(r#"{"daily_budget_usd":0.0}"#).unwrap();
+        assert!(AppSettings::migrate_v24(&mut unlimited));
+        assert!((unlimited.daily_budget_usd - 0.0).abs() < 1e-6);
     }
 }

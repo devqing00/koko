@@ -7,8 +7,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
@@ -19,6 +20,22 @@ const LIVE_WS_BASE: &str =
 
 const PRIMARY_LIVE_MODEL: &str = "gemini-live-1";
 const FALLBACK_LIVE_MODEL: &str = "gemini-2.5-flash-native-audio-preview-12-2025";
+
+fn rejected_live_setups() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn pcm_has_speech(pcm_bytes: &[u8]) -> bool {
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for chunk in pcm_bytes.chunks_exact(2) {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        sum += sample.unsigned_abs() as u64;
+        count += 1;
+    }
+    count > 0 && (sum / count) > 140
+}
 
 #[derive(Debug, Clone)]
 pub enum LiveClientMsg {
@@ -34,13 +51,28 @@ fn build_system_prompt(user_name: &str) -> String {
     } else {
         format!(" The user's name is {}.", user_name.trim())
     };
+    let active_win = system_ctl::active_window()
+        .map(|w| w.title)
+        .unwrap_or_default();
+    let brain_ctx = crate::memory::relevant_brain_context(&active_win, "");
+    let brain_block = if brain_ctx.is_empty() {
+        String::new()
+    } else {
+        format!("\nLocal memory:\n{brain_ctx}")
+    };
     format!(
-        "You are koko, a fast, warm, sharp real-time voice and screen companion on Windows.{who} \
-Speak naturally in 1-3 short sentences unless asked for depth. If the user interrupts you or asks something new, immediately stop your old thought and answer the new request. \
-Whenever describing what is on screen, summarizing a document/page, comparing options, debugging code, or checking numbers, ALSO call `show_visual` with 1-2 crisp cards using exact schema fields (e.g. `{{\"kind\":\"takeaway\",\"title\":\"...\",\"body\":\"...\",\"accent\":\"...\"}}`, or `table`, `diagram`, `formula`, `code_diff`) so sharp visual cards appear in the corners while you speak. \
-Use `annotate_screen` with normalized 0..1000 coordinates to draw vermilion arrows, circles, highlight boxes, or numbered pins straight onto the screen when pointing out specific buttons, clauses, or bugs. \
-Call `inspect_screen` before clicking or when you need a fresh view. \
-Confirm OS actions briefly as you perform them."
+        "You are koko, a fast, sharp, real-time voice and Windows desktop companion.{who} \
+Speak naturally in 1-3 short sentences unless asked for depth. If interrupted, immediately drop the old thought and handle the new request. \
+EXECUTION RULES (be sharp, act on the first try): \
+- To minimize/maximize/restore/close/snap/focus windows, use `control_window`. \
+- To click or type into a labeled button, tab, menu, link, or input, prefer `interact_ui` (exact native UI Automation) over blind `click_at`. \
+- To open apps, folders, Windows Settings pages, or websites, use `open_app_or_url` (accepts names like 'VS Code', 'Downloads', 'Bluetooth settings', 'youtube.com'). \
+- For files, processes, git, builds, math checks, system info, or fast automation, use `run_cli` (PowerShell). \
+- Every action tool returns a fresh post_action screenshot and UI elements — inspect it immediately to verify the task actually succeeded before saying Done! \
+VISUAL & ANNOTATION RULES: \
+- When asked WHERE something is or to explain a UI element/clause/bug on screen, call `annotate_screen` with `callout` (curved SVG arrow + wrapped explanation plaque), `arrow` (set target `target` or `x,y`), `text` (floating on-screen note), `box`, `circle`, or `pin`. \
+- When comparing options, summarizing a page, debugging code, or explaining flows, call `show_visual` with 1-3 crisp cards (`takeaway`, `diagram` with `flow`/`graph`/`timeline`/`bars`, `table`, `formula`, `code_diff`). Set `anchor_x`/`anchor_y` (0..1000) to place a card beside the relevant region. \
+- Use `remember_fact` when the user shares a lasting preference/workflow/location, and `recall_memory` to search prior local memory.{brain_block}"
     )
 }
 
@@ -127,7 +159,7 @@ pub fn build_live_setup(
                 "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
                 "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
                 "prefixPaddingMs": 200,
-                "silenceDurationMs": 550
+                "silenceDurationMs": 500
             },
             "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
         });
@@ -312,8 +344,18 @@ async fn connect_google_live(
     };
 
     for (model, handle, include_vad) in plan {
+        let sig = format!("{model}|vad={include_vad}");
+        if handle.is_none() {
+            let skipped = rejected_live_setups()
+                .lock()
+                .map(|s| s.contains(&sig) && s.len() < 4)
+                .unwrap_or(false);
+            if skipped {
+                continue;
+            }
+        }
         if !last_err.is_empty() {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
         crate::log::info(
             "live",
@@ -367,11 +409,18 @@ async fn connect_google_live(
 
                 match wait_setup {
                     Ok(Ok(())) => {
-                        crate::log::info("live", format!("Connected to {model}"));
+                        crate::log::info("live", format!("Connected to {model} (vad={include_vad})"));
                         return Ok((g_sink, g_stream, model));
                     }
                     Ok(Err(e)) => {
                         crate::log::warn("live", &e);
+                        if handle.is_none()
+                            && (e.contains("rejected setup") || e.contains("closed before ready"))
+                        {
+                            if let Ok(mut set) = rejected_live_setups().lock() {
+                                set.insert(sig);
+                            }
+                        }
                         last_err = e;
                     }
                     Err(_) => {
@@ -498,7 +547,7 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
         let ftx = frame_tx.clone();
         let st = state.clone();
         tokio::task::spawn_blocking(move || {
-            if let Ok(enc) = capture::capture_screen_compact(None, 768, 66) {
+            if let Ok(enc) = capture::capture_screen_compact(None, 1024, 72) {
                 let same = if force {
                     false
                 } else {
@@ -547,8 +596,8 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
         loop {
             tokio::select! {
                 _ = idle_tick.tick() => {
-                    if now_epoch_ms().saturating_sub(last_activity_ms) >= 60_000 {
-                        let msg = "Paused after 60s silence to save credits";
+                    if now_epoch_ms().saturating_sub(last_activity_ms) >= 180_000 {
+                        let msg = "Paused after 3m silence — tap wave or say Hey koko";
                         crate::log::info("live", msg);
                         let _ = send_json(
                             &mut client_tx,
@@ -627,11 +676,13 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                             if pcm_bytes.is_empty() {
                                 continue;
                             }
-                            let now = now_epoch_ms();
-                            last_activity_ms = now;
-                            if now.saturating_sub(last_frame_check_ms) >= 3_000 {
-                                last_frame_check_ms = now;
-                                spawn_capture(false);
+                            if pcm_has_speech(&pcm_bytes) {
+                                let now = now_epoch_ms();
+                                last_activity_ms = now;
+                                if now.saturating_sub(last_frame_check_ms) >= 3_000 {
+                                    last_frame_check_ms = now;
+                                    spawn_capture(false);
+                                }
                             }
                             let b64 = B64.encode(&pcm_bytes);
                             let audio_msg = json!({
@@ -695,7 +746,7 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                 }
                 maybe_google = g_stream.next() => {
                     let Some(Ok(gmsg)) = maybe_google else {
-                        if resume_handle.is_some() && resume_attempts < 2 {
+                        if resume_handle.is_some() && resume_attempts < 3 {
                             reconnect_reason = Some("upstream stream ended".into());
                             break;
                         }
@@ -708,10 +759,15 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                             Err(_) => continue,
                         },
                         GoogleWsMsg::Close(frame) => {
+                            let code_num = frame.as_ref().map(|f| u16::from(f.code)).unwrap_or(0);
                             let reason = frame
                                 .map(|f| format!("{} {}", f.code, f.reason))
                                 .unwrap_or_else(|| "closed".into());
                             crate::log::info("live", format!("Upstream closed: {reason}"));
+                            if code_num != 1008 && resume_attempts < 3 {
+                                reconnect_reason = Some(format!("upstream closed: {reason}"));
+                                break;
+                            }
                             break 'session;
                         }
                         _ => continue,
@@ -755,7 +811,14 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                         }
                         if let Some(tr) = sc["interimInputTranscription"]["text"].as_str() {
                             if !tr.trim().is_empty() {
-                                last_activity_ms = now_epoch_ms();
+                                let now = now_epoch_ms();
+                                last_activity_ms = now;
+                                if user_turn_buf.is_empty()
+                                    && now.saturating_sub(last_frame_check_ms) >= 1_200
+                                {
+                                    last_frame_check_ms = now;
+                                    spawn_capture(false);
+                                }
                                 let full_preview = if user_turn_buf.is_empty() {
                                     tr.trim().to_string()
                                 } else {
@@ -972,11 +1035,11 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
                     }
 
                     if v.get("goAway").is_some() {
-                        if resume_attempts < 2 {
+                        if resume_attempts < 3 {
                             reconnect_reason = Some("goAway".into());
                             break;
                         }
-                        let msg = "Session refreshed — tap mic to continue";
+                        let msg = "Session refreshed — tap wave to continue";
                         let _ = send_json(
                             &mut client_tx,
                             json!({ "type": "state", "phase": "idle", "detail": msg, "reason": msg }),
@@ -994,7 +1057,7 @@ pub async fn handle_live_ws(local_ws: WebSocket, state: Arc<AppState>) {
         crate::log::info(
             "live",
             format!(
-                "Reconnecting session ({reason}, attempt {resume_attempts}/2, handle={})",
+                "Reconnecting session ({reason}, attempt {resume_attempts}/3, handle={})",
                 resume_handle.is_some()
             ),
         );

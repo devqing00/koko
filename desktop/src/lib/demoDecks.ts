@@ -121,12 +121,13 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
         },
         {
           kind: 'diagram',
-          variant: 'flow',
+          variant: 'graph',
           title: 'Zero-waste pipeline',
           nodes: [
             { id: '1', label: 'dHash check', detail: 'Skips unchanged screens instantly (0 tokens).' },
             { id: '2', label: 'Flash-Lite', detail: '$0.30 / 1M input handles everyday asks.', highlight: true },
-            { id: '3', label: 'Local sliders', detail: 'Infinite live what-if tweaks at zero cost.' },
+            { id: '3', label: 'Local Brain', detail: 'On-device brain.json learns apps & preferences.' },
+            { id: '4', label: 'Local sliders', detail: 'Infinite live what-if tweaks at zero cost.' },
           ],
         },
       ],
@@ -149,12 +150,12 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
       cards: [
         {
           kind: 'diagram',
-          variant: 'flow',
+          variant: 'graph',
           title: 'Antigravity → Koko',
           nodes: [
             { id: '1', label: 'MCP Stdio', detail: '8 ultra-lean tools (<1,000 schema tokens total).' },
-            { id: '2', label: '127.0.0.1:47821', detail: 'Bearer-token local bridge. OS input locked OFF by default.', highlight: true },
-            { id: '3', label: 'Live Overlay', detail: 'Pushes diagrams, tables, and focus glances instantaneously.' },
+            { id: '2', label: 'UIA + CLI', detail: 'Grounded Windows control + hidden PowerShell.', highlight: true },
+            { id: '3', label: 'SVG Overlay', detail: 'Curved SVG callouts, text notes, and corner cards.' },
           ],
         },
         {

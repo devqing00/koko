@@ -50,6 +50,35 @@ export interface MemoryTurn {
   text: string;
 }
 
+export interface UserFact {
+  id: string;
+  category: string;
+  fact: string;
+  updated_at: string;
+}
+
+export interface LearnedControl {
+  role: string;
+  name: string;
+  nx: number;
+  ny: number;
+  hits: number;
+}
+
+export interface AppPlaybook {
+  app_key: string;
+  display_name: string;
+  launch_target?: string | null;
+  known_controls: LearnedControl[];
+  lessons: string[];
+  updated_at: string;
+}
+
+export interface LocalBrain {
+  user_facts: UserFact[];
+  app_playbooks: Record<string, AppPlaybook>;
+}
+
 export interface DiagnosticsSnapshot {
   version: string;
   backend: string;
@@ -119,8 +148,46 @@ const PREVIEW_HISTORY: MemoryTurn[] = [
   },
 ];
 
+const PREVIEW_BRAIN: LocalBrain = {
+  user_facts: [
+    {
+      id: 'f1',
+      category: 'preference',
+      fact: 'Prefer concise answers and curved SVG callout arrows over long walls of text.',
+      updated_at: new Date().toISOString(),
+    },
+    {
+      id: 'f2',
+      category: 'workflow',
+      fact: 'Uses VS Code + PowerShell for local Rust & TypeScript builds.',
+      updated_at: new Date().toISOString(),
+    },
+  ],
+  app_playbooks: {
+    'visual studio code': {
+      app_key: 'visual studio code',
+      display_name: 'Visual Studio Code',
+      launch_target: 'code',
+      known_controls: [
+        { role: 'button', name: 'Run', nx: 740, ny: 120, hits: 6 },
+        { role: 'input', name: 'Search', nx: 420, ny: 85, hits: 4 },
+      ],
+      lessons: ['Use Ctrl+P to jump straight to files faster than clicking Explorer.'],
+      updated_at: new Date().toISOString(),
+    },
+    'google chrome': {
+      app_key: 'google chrome',
+      display_name: 'Google Chrome',
+      launch_target: 'chrome',
+      known_controls: [{ role: 'input', name: 'Address bar', nx: 460, ny: 60, hits: 9 }],
+      lessons: [],
+      updated_at: new Date().toISOString(),
+    },
+  },
+};
+
 const PREVIEW_DIAGNOSTICS: DiagnosticsSnapshot = {
-  version: '2.3.2',
+  version: '2.4.0',
   backend: 'gemini',
   has_api_key: true,
   autostart_enabled: true,
@@ -141,7 +208,7 @@ const PREVIEW_DIAGNOSTICS: DiagnosticsSnapshot = {
   log_path: '%LOCALAPPDATA%\\koko\\koko.log',
   hotkeys: ['Ctrl+Alt+K', 'Ctrl+Shift+K', 'Ctrl+Shift+E', 'Ctrl+Shift+Q'],
   recent_logs: [
-    '08:14:02.114 [INFO] [app] --- koko v2.3.2 starting (windows) ---',
+    '08:14:02.114 [INFO] [app] --- koko v2.4.0 starting (windows) ---',
     '08:14:02.142 [INFO] [autostart] enabled HKCU\\Run\\koko = "...\\koko.exe" --minimized',
     '08:14:02.192 [INFO] [win] created settings window (540x680, visible=true, post_install=false)',
     '08:14:02.241 [INFO] [wake] WASAPI opened \'USB Studio Microphone\' (autoconvert-16k-f32, 16000 Hz, 1 ch, f32)',
@@ -222,6 +289,12 @@ export function SettingsWindow({
   const [bridgeInfo, setBridgeInfo] = useState<BridgeInfo | null>(null);
   const [audioInputs, setAudioInputs] = useState<AudioInputInfo[]>(isPreview ? PREVIEW_MICS : []);
   const [history, setHistory] = useState<MemoryTurn[]>(isPreview ? PREVIEW_HISTORY : []);
+  const [brain, setBrain] = useState<LocalBrain>(
+    isPreview ? PREVIEW_BRAIN : { user_facts: [], app_playbooks: {} }
+  );
+  const [factDraft, setFactDraft] = useState('');
+  const [factCat, setFactCat] = useState('preference');
+  const [brainCleared, setBrainCleared] = useState(false);
   const [historyQuery, setHistoryQuery] = useState('');
   const [copiedTurnIdx, setCopiedTurnIdx] = useState<number | null>(null);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot | null>(isPreview ? PREVIEW_DIAGNOSTICS : null);
@@ -316,6 +389,19 @@ export function SettingsWindow({
     }
   }, [isPreview]);
 
+  const refreshBrain = useCallback(async () => {
+    if (isPreview) return;
+    try {
+      const snap = await ipcInvoke<LocalBrain>('get_brain_snapshot');
+      setBrain({
+        user_facts: snap?.user_facts ?? [],
+        app_playbooks: snap?.app_playbooks ?? {},
+      });
+    } catch {
+      // ignore
+    }
+  }, [isPreview]);
+
   // Reset scroll offset cleanly whenever switching tabs
   useEffect(() => {
     if (scrollRef.current) {
@@ -323,10 +409,11 @@ export function SettingsWindow({
     }
     if (!wizardMode && activeTab === 'history') {
       void refreshHistory();
+      void refreshBrain();
     } else if (!wizardMode && activeTab === 'power') {
       void refreshDiagnostics();
     }
-  }, [activeTab, wizardMode, refreshHistory, refreshDiagnostics]);
+  }, [activeTab, wizardMode, refreshHistory, refreshBrain, refreshDiagnostics]);
 
   // Sync native root background theme cleanly whenever switching between Wizard and Settings
   useEffect(() => {
@@ -381,6 +468,17 @@ export function SettingsWindow({
 
     void ipcInvoke<MemoryTurn[]>('get_memory')
       .then((items) => alive && setHistory(items))
+      .catch(() => {});
+
+    void ipcInvoke<LocalBrain>('get_brain_snapshot')
+      .then(
+        (b) =>
+          alive &&
+          setBrain({
+            user_facts: b?.user_facts ?? [],
+            app_playbooks: b?.app_playbooks ?? {},
+          })
+      )
       .catch(() => {});
 
     void ipcInvoke<DiagnosticsSnapshot>('get_diagnostics')
@@ -789,7 +887,7 @@ export function SettingsWindow({
 
         <section className="ob-main">
           <header className="ob-bar" onPointerDown={dragStart}>
-            <span className="ob-bar-title">Setup · v2.3</span>
+            <span className="ob-bar-title">Setup · v2.4</span>
             <WinControls onClose={closeWindow} onMin={minimizeWindow} />
           </header>
 
@@ -1175,7 +1273,7 @@ export function SettingsWindow({
 
       {postInstallBanner && (
         <div className="ns-banner" role="status">
-          <span>koko v2.3 installed — review settings or press Ctrl+Alt+K anytime.</span>
+          <span>koko v2.4 installed — review settings or press Ctrl+Alt+K anytime.</span>
           <button type="button" aria-label="Dismiss banner" onClick={() => setPostInstallBanner(false)}>×</button>
         </div>
       )}
@@ -1393,79 +1491,212 @@ export function SettingsWindow({
         )}
 
         {activeTab === 'history' && (
-          <section className="ns-section ns-history-wrap">
-            <div className="ns-row-between">
-              <span className="ns-label">Recent 24h memory</span>
-              <button
-                type="button"
-                className="ns-btn-outline"
-                disabled={history.length === 0}
-                onClick={async () => {
-                  if (!isPreview) await ipcInvoke('clear_memory');
-                  setHistory([]);
-                  setMemoryDone(true);
-                  window.setTimeout(() => setMemoryDone(false), 1600);
+          <>
+            <section className="ns-section">
+              <div className="ns-row-between">
+                <span className="ns-label">100% Local Brain · on-device</span>
+                <button
+                  type="button"
+                  className="ns-btn-outline"
+                  disabled={
+                    brain.user_facts.length === 0 &&
+                    Object.keys(brain.app_playbooks).length === 0
+                  }
+                  onClick={async () => {
+                    if (!isPreview) await ipcInvoke('clear_brain');
+                    setBrain({ user_facts: [], app_playbooks: {} });
+                    setBrainCleared(true);
+                    window.setTimeout(() => setBrainCleared(false), 1600);
+                  }}
+                >
+                  {brainCleared ? 'Cleared ✓' : 'Clear brain'}
+                </button>
+              </div>
+              <form
+                className="ns-brain-add"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const clean = factDraft.trim();
+                  if (!clean) return;
+                  if (isPreview) {
+                    const localFact: UserFact = {
+                      id: `f-${Date.now()}`,
+                      category: factCat,
+                      fact: clean,
+                      updated_at: new Date().toISOString(),
+                    };
+                    setBrain((prev) => ({
+                      ...prev,
+                      user_facts: [localFact, ...prev.user_facts],
+                    }));
+                    setFactDraft('');
+                    return;
+                  }
+                  try {
+                    const saved = await ipcInvoke<UserFact>('add_brain_fact', {
+                      fact: clean,
+                      category: factCat,
+                    });
+                    setBrain((prev) => ({
+                      ...prev,
+                      user_facts: [
+                        saved,
+                        ...prev.user_facts.filter((f) => f.id !== saved.id),
+                      ],
+                    }));
+                    setFactDraft('');
+                  } catch {
+                    // ignore transient write errors
+                  }
                 }}
               >
-                {memoryDone ? 'Cleared ✓' : 'Clear all'}
-              </button>
-            </div>
-            <input
-              type="search"
-              className="ns-input"
-              placeholder="Search recent conversations…"
-              value={historyQuery}
-              onChange={(e) => setHistoryQuery(e.target.value)}
-              aria-label="Search history"
-            />
-            {filteredHistory.length === 0 ? (
-              <div className="ns-history-empty">
-                {history.length === 0
-                  ? 'No turns saved in the last 24 hours.'
-                  : 'No matches for that filter.'}
-              </div>
-            ) : (
-              <div className="ns-history-list">
-                {filteredHistory.map((turn, idx) => (
-                  <article key={`${turn.ts}-${idx}`} className={`ns-history-item is-${turn.role}`}>
-                    <div className="ns-history-meta">
-                      <span className="ns-role-badge">
-                        {turn.role === 'user' ? 'You' : turn.role === 'mcp' ? 'MCP' : 'koko'}
-                      </span>
-                      <span className="ns-mono-soft">{formatTurnTime(turn.ts)}</span>
-                      <div className="ns-history-actions">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void navigator.clipboard?.writeText(turn.text).then(() => {
-                              setCopiedTurnIdx(idx);
-                              window.setTimeout(() => setCopiedTurnIdx(null), 1400);
-                            });
-                          }}
-                        >
-                          {copiedTurnIdx === idx ? '✓' : 'Copy'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!isPreview) {
-                              void ipcInvoke('summon_hud', {
-                                startLive: false,
-                                initialPrompt: `Follow up on: ${turn.text}`,
-                              });
-                            }
-                          }}
-                        >
-                          Follow up
-                        </button>
-                      </div>
+                <input
+                  type="text"
+                  className="ns-input"
+                  placeholder="Remember a preference, shortcut, or project rule…"
+                  value={factDraft}
+                  onChange={(e) => setFactDraft(e.target.value)}
+                  aria-label="New local brain fact"
+                />
+                <select
+                  className="ns-brain-select"
+                  value={factCat}
+                  onChange={(e) => setFactCat(e.target.value)}
+                  aria-label="Fact category"
+                >
+                  <option value="preference">preference</option>
+                  <option value="workflow">workflow</option>
+                  <option value="project">project</option>
+                  <option value="identity">identity</option>
+                  <option value="note">note</option>
+                </select>
+                <button type="submit" className="ns-btn-outline">
+                  Save
+                </button>
+              </form>
+
+              {brain.user_facts.length === 0 ? (
+                <div className="ns-history-empty">
+                  Say &quot;remember that I prefer…&quot; or add a rule above. Stored strictly in brain.json.
+                </div>
+              ) : (
+                <div className="ns-brain-facts">
+                  {brain.user_facts.map((f) => (
+                    <div key={f.id} className="ns-brain-fact">
+                      <span className="ns-brain-cat">{f.category}</span>
+                      <span className="ns-brain-fact-text">{f.fact}</span>
+                      <button
+                        type="button"
+                        className="ns-brain-del"
+                        aria-label="Delete fact"
+                        onClick={async () => {
+                          if (!isPreview) {
+                            await ipcInvoke('delete_brain_fact', { id: f.id }).catch(() => {});
+                          }
+                          setBrain((prev) => ({
+                            ...prev,
+                            user_facts: prev.user_facts.filter((x) => x.id !== f.id),
+                          }));
+                        }}
+                      >
+                        ×
+                      </button>
                     </div>
-                    <p>{turn.text}</p>
-                  </article>
-                ))}
+                  ))}
+                </div>
+              )}
+
+              {Object.values(brain.app_playbooks).length > 0 && (
+                <>
+                  <span className="ns-label" style={{ marginTop: 6 }}>
+                    Learned apps &amp; controls
+                  </span>
+                  <div className="ns-brain-apps">
+                    {Object.values(brain.app_playbooks).map((pb) => (
+                      <span key={pb.app_key} className="ns-brain-app-pill">
+                        {pb.display_name || pb.app_key}{' '}
+                        <b>· {pb.known_controls.length} UI</b>
+                      </span>
+                    ))}
+                  </div>
+                </>
+              )}
+            </section>
+
+            <section className="ns-section ns-history-wrap">
+              <div className="ns-row-between">
+                <span className="ns-label">Recent 24h memory</span>
+                <button
+                  type="button"
+                  className="ns-btn-outline"
+                  disabled={history.length === 0}
+                  onClick={async () => {
+                    if (!isPreview) await ipcInvoke('clear_memory');
+                    setHistory([]);
+                    setMemoryDone(true);
+                    window.setTimeout(() => setMemoryDone(false), 1600);
+                  }}
+                >
+                  {memoryDone ? 'Cleared ✓' : 'Clear all'}
+                </button>
               </div>
-            )}
-          </section>
+              <input
+                type="search"
+                className="ns-input"
+                placeholder="Search recent conversations…"
+                value={historyQuery}
+                onChange={(e) => setHistoryQuery(e.target.value)}
+                aria-label="Search history"
+              />
+              {filteredHistory.length === 0 ? (
+                <div className="ns-history-empty">
+                  {history.length === 0
+                    ? 'No turns saved in the last 24 hours.'
+                    : 'No matches for that filter.'}
+                </div>
+              ) : (
+                <div className="ns-history-list">
+                  {filteredHistory.map((turn, idx) => (
+                    <article key={`${turn.ts}-${idx}`} className={`ns-history-item is-${turn.role}`}>
+                      <div className="ns-history-meta">
+                        <span className="ns-role-badge">
+                          {turn.role === 'user' ? 'You' : turn.role === 'mcp' ? 'MCP' : 'koko'}
+                        </span>
+                        <span className="ns-mono-soft">{formatTurnTime(turn.ts)}</span>
+                        <div className="ns-history-actions">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(turn.text).then(() => {
+                                setCopiedTurnIdx(idx);
+                                window.setTimeout(() => setCopiedTurnIdx(null), 1400);
+                              });
+                            }}
+                          >
+                            {copiedTurnIdx === idx ? '✓' : 'Copy'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!isPreview) {
+                                void ipcInvoke('summon_hud', {
+                                  startLive: false,
+                                  initialPrompt: `Follow up on: ${turn.text}`,
+                                });
+                              }
+                            }}
+                          >
+                            Follow up
+                          </button>
+                        </div>
+                      </div>
+                      <p>{turn.text}</p>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
         )}
 
         {activeTab === 'power' && (
@@ -1537,15 +1768,15 @@ export function SettingsWindow({
               <div className="ns-row-between">
                 <span className="ns-label">Daily budget cap</span>
                 <span className="ns-accent">
-                  ${usage.today_usd.toFixed(4)} / ${settings.daily_budget_usd.toFixed(2)}
+                  ${usage.today_usd.toFixed(4)} / {settings.daily_budget_usd <= 0 ? 'Unlimited' : `$${settings.daily_budget_usd.toFixed(2)}`}
                 </span>
               </div>
               <input
                 type="range"
                 className="ns-range"
-                min={0.1}
-                max={5.0}
-                step={0.1}
+                min={0}
+                max={25}
+                step={0.5}
                 value={settings.daily_budget_usd}
                 onChange={(e) => void commitSettings({ ...settings, daily_budget_usd: Number(e.target.value) })}
               />
@@ -1632,7 +1863,7 @@ export function SettingsWindow({
             <section className="ns-section ns-diag-card">
               <div className="ns-row-between">
                 <span className="ns-label">System Health &amp; Live Logs</span>
-                <span className="ns-mono-soft">v{diagnostics?.version || '2.3.0'}</span>
+                <span className="ns-mono-soft">v{diagnostics?.version || '2.4.0'}</span>
               </div>
               <div className="ns-diag-chips">
                 <span className={`ns-diag-chip ${diagnostics?.autostart_enabled ? 'is-ok' : 'is-warn'}`}>

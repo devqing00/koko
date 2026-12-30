@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod agy;
 pub mod bridge;
 pub mod capture;
@@ -8,6 +10,7 @@ pub mod log;
 pub mod memory;
 pub mod state;
 pub mod system_ctl;
+pub mod uia;
 pub mod wake;
 pub mod webview2_loader;
 
@@ -54,20 +57,26 @@ pub mod desktop {
     const WIZARD_H: f64 = 560.0;
     const SETTINGS_W: f64 = 540.0;
     const SETTINGS_H: f64 = 680.0;
-    const HUD_COLLAPSED_W: f64 = 196.0;
-    const HUD_COLLAPSED_H: f64 = 84.0;
-    const HUD_W: f64 = 520.0;
+    const HUD_COLLAPSED_W: f64 = 164.0;
+    const HUD_COLLAPSED_H: f64 = 64.0;
+    const HUD_W: f64 = 476.0;
     const HUD_H: f64 = 196.0;
-    const HUD_EXPANDED_W: f64 = 544.0;
-    const HUD_EXPANDED_H: f64 = 468.0;
+    const HUD_EXPANDED_W: f64 = 524.0;
+    const HUD_EXPANDED_H: f64 = 460.0;
     const CARD_W: f64 = 336.0;
     const CARD_DEFAULT_H: f64 = 220.0;
     const CARD_GAP: f64 = 14.0;
 
-    fn hud_dims_for(mode: &str) -> (f64, f64) {
+    fn hud_dims_for(mode: &str, height_opt: Option<f64>) -> (f64, f64) {
         match mode {
             "collapsed" => (HUD_COLLAPSED_W, HUD_COLLAPSED_H),
-            "expanded" => (HUD_EXPANDED_W, HUD_EXPANDED_H),
+            "expanded" => (
+                HUD_EXPANDED_W,
+                height_opt
+                    .filter(|h| h.is_finite())
+                    .map(|h| h.clamp(220.0, HUD_EXPANDED_H))
+                    .unwrap_or(HUD_EXPANDED_H),
+            ),
             _ => (HUD_W, HUD_H),
         }
     }
@@ -403,27 +412,89 @@ pub mod desktop {
         }
     }
 
-    /// Computes non-overlapping 2-column positions for visible cards so they NEVER stack on top
-    /// of each other or collide with the bottom-center HUD on 1280x720 / 1366x768 / 1080p screens.
+    /// Computes non-overlapping spatial positions for visible cards. Cards with `anchor_x`/`anchor_y`
+    /// (0..1000) sit beside the referenced screen point; unanchored cards stay cleanly in a 2-column
+    /// margin avoiding the bottom-center HUD on 1280x720 / 1366x768 / 1080p screens.
     fn compute_card_positions(app: &AppHandle, state: &AppState) -> [(f64, f64); 3] {
         let (wx, wy, ww, wh, _scale) = active_monitor_work_area(app);
         let heights = state.card_heights.lock().map(|h| *h).unwrap_or([CARD_DEFAULT_H; 3]);
         let hud_h = state.hud_height.lock().map(|h| *h).unwrap_or(HUD_H);
+        let hud_w = HUD_EXPANDED_W.max(HUD_W);
         let hud_top = wy + wh - hud_h - 24.0;
-        let hud_left = wx + (ww - HUD_EXPANDED_W.max(HUD_W)) * 0.5;
-        let hud_right = hud_left + HUD_EXPANDED_W.max(HUD_W);
+        let hud_left = wx + (ww - hud_w) * 0.5;
+        let hud_right = hud_left + hud_w;
+
+        let anchors: [Option<(f64, f64)>; 3] = state
+            .active_deck
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .and_then(|d| d["cards"].as_array().cloned())
+            .map(|cards| {
+                let mut arr = [None; 3];
+                for (i, c) in cards.iter().take(3).enumerate() {
+                    if let (Some(ax), Some(ay)) = (c["anchor_x"].as_f64(), c["anchor_y"].as_f64()) {
+                        if ax.is_finite() && ay.is_finite() {
+                            arr[i] = Some((ax.clamp(0.0, 1000.0), ay.clamp(0.0, 1000.0)));
+                        }
+                    }
+                }
+                arr
+            })
+            .unwrap_or([None; 3]);
 
         let top_pad = wy + 20.0;
         let bottom_limit = wy + wh - 20.0;
-        let col0_x = (wx + ww - CARD_W - 18.0).max(wx + 18.0);
-        let col1_x = wx + 18.0;
+        let min_x = wx + 18.0;
+        let max_x = (wx + ww - CARD_W - 18.0).max(min_x);
+        let col0_x = max_x;
+        let col1_x = min_x;
+
+        let overlaps_rect = |x: f64, y: f64, w: f64, h: f64, r: (f64, f64, f64, f64)| -> bool {
+            x < (r.0 + r.2 + CARD_GAP)
+                && (x + w + CARD_GAP) > r.0
+                && y < (r.1 + r.3 + CARD_GAP)
+                && (y + h + CARD_GAP) > r.1
+        };
 
         let mut coords = [(col0_x, top_pad); 3];
+        let mut placed: Vec<(f64, f64, f64, f64)> = Vec::new();
         let mut col = 0usize;
         let mut y = top_pad;
 
         for slot in 0..3 {
             let h = heights[slot].clamp(110.0, 440.0);
+            let max_y = (bottom_limit - h).max(top_pad);
+
+            if let Some((nax, nay)) = anchors[slot] {
+                let ax = wx + (nax / 1000.0) * ww;
+                let ay = wy + (nay / 1000.0) * wh;
+                let right_x = (ax + 48.0).clamp(min_x, max_x);
+                let left_x = (ax - CARD_W - 48.0).clamp(min_x, max_x);
+                let prefer_right = (ax + 48.0 + CARD_W) <= (wx + ww - 18.0);
+                let base_y = (ay - h * 0.5).clamp(top_pad, max_y);
+                let candidates = [
+                    (if prefer_right { right_x } else { left_x }, base_y),
+                    (if prefer_right { left_x } else { right_x }, base_y),
+                    (if prefer_right { right_x } else { left_x }, (base_y - 120.0).clamp(top_pad, max_y)),
+                    (if prefer_right { right_x } else { left_x }, (base_y + 120.0).clamp(top_pad, max_y)),
+                    (col0_x, top_pad),
+                    (col1_x, top_pad),
+                ];
+                let hud_rect = (hud_left, hud_top, hud_w, hud_h + 24.0);
+                let chosen = candidates
+                    .iter()
+                    .copied()
+                    .find(|&(cx, cy)| {
+                        !overlaps_rect(cx, cy, CARD_W, h, hud_rect)
+                            && placed.iter().all(|&p| !overlaps_rect(cx, cy, CARD_W, h, p))
+                    })
+                    .unwrap_or((col0_x, base_y));
+                coords[slot] = chosen;
+                placed.push((chosen.0, chosen.1, CARD_W, h));
+                continue;
+            }
+
             let cur_x = if col == 0 { col0_x } else { col1_x };
             let hits_hud = cur_x < hud_right && (cur_x + CARD_W) > hud_left && (y + h) > hud_top;
             let overflows_bottom = (y + h) > bottom_limit;
@@ -437,9 +508,27 @@ pub mod desktop {
                 y = top_pad;
             }
             let final_x = if col == 0 { col0_x } else { col1_x };
-            let max_y = (bottom_limit - h).max(top_pad);
-            coords[slot] = (final_x, y.min(max_y));
-            y += h + CARD_GAP;
+            let mut final_y = y.min(max_y);
+            // Bump down past any already-placed anchored card in the same column
+            for _ in 0..4 {
+                if let Some(&p) = placed.iter().find(|&&p| overlaps_rect(final_x, final_y, CARD_W, h, p)) {
+                    let next_y = p.1 + p.3 + CARD_GAP;
+                    if next_y + h <= bottom_limit {
+                        final_y = next_y;
+                    } else if col == 0 && col0_x >= (col1_x + CARD_W + CARD_GAP) {
+                        col = 1;
+                        break;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let fx = if col == 0 { col0_x } else { col1_x };
+            coords[slot] = (fx, final_y.clamp(top_pad, max_y));
+            placed.push((coords[slot].0, coords[slot].1, CARD_W, h));
+            y = coords[slot].1 + h + CARD_GAP;
         }
         coords
     }
@@ -1162,6 +1251,7 @@ pub mod desktop {
             dhash: enc.dhash,
             dominant_luma: enc.dominant_luma,
             crop_rect: rect.clone(),
+            captured_at_ms: now_epoch_ms(),
         };
         if let Ok(mut g) = state.last_capture.lock() {
             *g = Some(saved.clone());
@@ -1201,11 +1291,29 @@ pub mod desktop {
             req.image_base64 = None;
             req.dhash = Some("text-only".into());
         } else if req.image_base64.is_none() {
-            if let Ok(guard) = state.last_capture.lock() {
-                if let Some(last) = guard.as_ref() {
-                    req.image_base64 = Some(last.base64_jpeg.clone());
-                    req.dhash = Some(last.dhash.clone());
+            let now = now_epoch_ms();
+            let fresh_lasso = state.last_capture.lock().ok().and_then(|mut guard| {
+                let is_fresh = guard
+                    .as_ref()
+                    .map(|l| now.saturating_sub(l.captured_at_ms) <= 20_000)
+                    .unwrap_or(false);
+                if is_fresh {
+                    guard.take()
+                } else {
+                    *guard = None;
+                    None
                 }
+            });
+            if let Some(last) = fresh_lasso {
+                req.image_base64 = Some(last.base64_jpeg);
+                req.dhash = Some(last.dhash);
+            } else if let Ok(Ok(enc)) = tokio::task::spawn_blocking(|| {
+                capture::capture_screen_compact(None, 1152, 74)
+            })
+            .await
+            {
+                req.image_base64 = Some(enc.base64_jpeg);
+                req.dhash = Some(enc.dhash);
             }
         }
 
@@ -1315,11 +1423,16 @@ pub mod desktop {
     }
 
     #[tauri::command]
-    fn set_hud_mode(app: AppHandle, state: State<'_, Arc<AppState>>, mode: String) {
+    fn set_hud_mode(
+        app: AppHandle,
+        state: State<'_, Arc<AppState>>,
+        mode: String,
+        height: Option<f64>,
+    ) {
         let Some(win) = app.get_webview_window("hud") else {
             return;
         };
-        let (new_w, new_h) = hud_dims_for(mode.trim());
+        let (new_w, new_h) = hud_dims_for(mode.trim(), height);
         let (wx, wy, ww, wh, fallback_scale) = active_monitor_work_area(&app);
         let scale = win.scale_factor().unwrap_or(fallback_scale).max(0.5);
 
@@ -1421,6 +1534,34 @@ pub mod desktop {
     #[tauri::command]
     fn clear_memory() -> Result<(), String> {
         memory::clear_memory()
+    }
+
+    #[tauri::command]
+    async fn get_brain_snapshot() -> Result<memory::LocalBrain, String> {
+        tauri::async_runtime::spawn_blocking(memory::get_brain_snapshot)
+            .await
+            .map_err(|e| format!("brain join error: {e}"))
+    }
+
+    #[tauri::command]
+    async fn add_brain_fact(fact: String, category: String) -> Result<memory::UserFact, String> {
+        tauri::async_runtime::spawn_blocking(move || memory::remember_fact(&fact, &category))
+            .await
+            .map_err(|e| format!("brain join error: {e}"))?
+    }
+
+    #[tauri::command]
+    async fn delete_brain_fact(id: String) -> Result<bool, String> {
+        tauri::async_runtime::spawn_blocking(move || memory::delete_fact(&id))
+            .await
+            .map_err(|e| format!("brain join error: {e}"))?
+    }
+
+    #[tauri::command]
+    async fn clear_brain() -> Result<(), String> {
+        tauri::async_runtime::spawn_blocking(memory::clear_brain)
+            .await
+            .map_err(|e| format!("brain join error: {e}"))?
     }
 
     #[tauri::command]
@@ -1754,7 +1895,18 @@ pub mod desktop {
                 }
 
                 apply_wake(&handle);
-                spawn_cursor_gaze_thread(handle);
+                spawn_cursor_gaze_thread(handle.clone());
+
+                // Pre-warm the transparent click-through lasso/annotation overlay offscreen
+                // so the very first curved SVG arrow or callout plaque renders instantaneously.
+                let prewarm_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                    if let Some(win) = ensure_lasso_window_safe(prewarm_handle).await {
+                        let _ = win.set_ignore_cursor_events(true);
+                        let _ = win.hide();
+                    }
+                });
 
                 log::info("app", "setup() completed cleanly");
                 Ok(())
@@ -1801,6 +1953,10 @@ pub mod desktop {
                 clear_deck,
                 get_memory,
                 clear_memory,
+                get_brain_snapshot,
+                add_brain_fact,
+                delete_brain_fact,
+                clear_brain,
                 abort_agent,
                 quit_app,
             ])

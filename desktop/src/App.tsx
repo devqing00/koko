@@ -15,20 +15,55 @@ type PreviewView = 'onboarding' | 'settings' | 'hud';
 
 const PREVIEW_ANNOTATIONS: Record<string, ScreenAnnotation[]> = {
   contract: [
-    { kind: 'arrow', x: 530, y: 410, x2: 446, y2: 452, label: '+142% auto-jump' },
-    { kind: 'pin', x: 472, y: 505, label: '30d opt-out' },
+    {
+      kind: 'callout',
+      x: 432,
+      y: 448,
+      title: 'Auto-renew jump',
+      label: 'Starter $12/mo jumps to $29/mo (+142%) unless you cancel 30 days ahead.',
+    },
+    {
+      kind: 'text',
+      x: 54,
+      y: 595,
+      title: 'Tip',
+      label: 'Say "draft a non-renewal email" and koko handles it locally.',
+    },
   ],
   code: [
-    { kind: 'box', x: 48, y: 318, w: 332, h: 72 },
-    { kind: 'pin', x: 472, y: 356, label: 'Serial await loop' },
-    { kind: 'pin', x: 472, y: 428, label: '2,410 ms spike' },
+    { kind: 'box', x: 48, y: 318, w: 332, h: 72, label: 'Serial await loop' },
+    {
+      kind: 'callout',
+      x: 382,
+      y: 356,
+      title: '2,410 ms bottleneck',
+      label: '20 uploads run one after another. Promise.all drops it to ~180 ms.',
+    },
   ],
   budget: [
-    { kind: 'arrow', x: 530, y: 290, x2: 446, y2: 322, label: '8% APR' },
+    {
+      kind: 'callout',
+      x: 446,
+      y: 322,
+      title: '8.0% APR',
+      label: 'Compounded annually across 5 years = $10,560.',
+    },
   ],
   mcp: [
-    { kind: 'pin', x: 472, y: 274, label: '0-img inspect' },
-    { kind: 'arrow', x: 530, y: 440, x2: 446, y2: 400, label: 'Live vector draw' },
+    {
+      kind: 'callout',
+      x: 380,
+      y: 280,
+      title: 'UIA + Local Brain',
+      label: 'Snaps arrows straight onto native Windows controls with zero guessing.',
+    },
+    {
+      kind: 'text',
+      x: 54,
+      y: 595,
+      title: '0-img inspect',
+      label: 'Active window metadata takes ~45 tokens.',
+    },
   ],
 };
 
@@ -137,14 +172,14 @@ function BrowserPreviewShowcase() {
     setBatchId((b) => b + 1);
   };
 
-  const dockW = hudMode === 'collapsed' ? 196 : hudMode === 'expanded' ? 544 : 520;
-  const dockH = hudMode === 'collapsed' ? 84 : hudMode === 'expanded' ? 468 : 168;
+  const dockW = hudMode === 'collapsed' ? 164 : hudMode === 'expanded' ? 524 : 476;
+  const dockH = hudMode === 'collapsed' ? 64 : hudMode === 'expanded' ? 460 : 168;
 
   return (
     <div className="v4-preview-stage">
-      {/* Compact top mode switcher for previewing all Koko v2.3 native surfaces */}
-      <nav className="preview-switcher v4-switcher" aria-label="Koko v2.3 Preview">
-        <span className="ps-brand">koko v2.3 · native</span>
+      {/* Compact top mode switcher for previewing all Koko v2.4 native surfaces */}
+      <nav className="preview-switcher v4-switcher" aria-label="Koko v2.4 Preview">
+        <span className="ps-brand">koko v2.4 · native</span>
         <div className="ps-tabs">
           <button
             type="button"

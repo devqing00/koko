@@ -23,6 +23,8 @@ export interface TakeawayCard {
   title: string;
   body: string;
   accent?: string | null;
+  anchor_x?: number;
+  anchor_y?: number;
 }
 
 export interface DiagramNode {
@@ -38,10 +40,12 @@ export interface DiagramNode {
 
 export interface DiagramCard {
   kind: 'diagram';
-  variant: 'flow' | 'timeline' | 'bars' | 'annotated';
+  variant: 'flow' | 'graph' | 'timeline' | 'bars' | 'annotated';
   title: string;
   nodes: DiagramNode[];
   cropImage?: string;
+  anchor_x?: number;
+  anchor_y?: number;
 }
 
 export interface TableCard {
@@ -50,6 +54,8 @@ export interface TableCard {
   columns: string[];
   rows: (string | number)[][];
   highlight_row?: number | null;
+  anchor_x?: number;
+  anchor_y?: number;
 }
 
 export interface FormulaVar {
@@ -70,6 +76,8 @@ export interface FormulaCard {
   unit?: string;
   vars: FormulaVar[];
   note?: string;
+  anchor_x?: number;
+  anchor_y?: number;
 }
 
 export interface CodeDiffCard {
@@ -79,6 +87,8 @@ export interface CodeDiffCard {
   before: string;
   after: string;
   note?: string;
+  anchor_x?: number;
+  anchor_y?: number;
 }
 
 export type VisualCard =
@@ -140,7 +150,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   model_tier: 'saver',
   default_mode: 'voice',
   voice_name: 'Kore',
-  daily_budget_usd: 1.0,
+  daily_budget_usd: 15.0,
   allow_mcp_control: true,
   allow_mcp_input: false,
   allow_agent_actions: true,
@@ -183,9 +193,19 @@ export function normalizeVisualCard(raw: unknown, fallbackTitle = 'Visual Note')
   const title = asDisplayString(obj.title ?? obj.heading ?? obj.name) || fallbackTitle;
   const rawKind = asDisplayString(obj.kind ?? obj.type).toLowerCase();
 
+  const anchorRawX = Number(obj.anchor_x);
+  const anchorRawY = Number(obj.anchor_y);
+  const anchorPatch: { anchor_x?: number; anchor_y?: number } = {};
+  if (obj.anchor_x != null && Number.isFinite(anchorRawX)) {
+    anchorPatch.anchor_x = Math.min(1000, Math.max(0, anchorRawX));
+  }
+  if (obj.anchor_y != null && Number.isFinite(anchorRawY)) {
+    anchorPatch.anchor_y = Math.min(1000, Math.max(0, anchorRawY));
+  }
+
   const resolvedKind = (() => {
     if (['takeaway', 'summary', 'note', 'card', 'key_takeaway'].includes(rawKind)) return 'takeaway';
-    if (['diagram', 'flow', 'timeline', 'bars', 'chart'].includes(rawKind)) return 'diagram';
+    if (['diagram', 'flow', 'graph', 'timeline', 'bars', 'chart'].includes(rawKind)) return 'diagram';
     if (['table', 'comparison'].includes(rawKind)) return 'table';
     if (['formula', 'math', 'calc'].includes(rawKind)) return 'formula';
     if (['code_diff', 'diff', 'code'].includes(rawKind)) return 'code_diff';
@@ -202,7 +222,7 @@ export function normalizeVisualCard(raw: unknown, fallbackTitle = 'Visual Note')
         obj.body ?? obj.content ?? obj.text ?? obj.summary ?? obj.description ?? obj.points ?? obj.bullets
       ) || title;
     const accent = asDisplayString(obj.accent ?? obj.badge ?? obj.callout) || null;
-    return { kind: 'takeaway', title, body, accent };
+    return { kind: 'takeaway', title, body, accent, ...anchorPatch };
   };
 
   if (resolvedKind === 'diagram' && Array.isArray(obj.nodes)) {
@@ -214,7 +234,9 @@ export function normalizeVisualCard(raw: unknown, fallbackTitle = 'Visual Note')
           ? 'bars'
           : rawVariant === 'annotated'
             ? 'annotated'
-            : 'flow';
+            : rawVariant === 'graph'
+              ? 'graph'
+              : 'flow';
     const nodes: DiagramNode[] = obj.nodes
       .map((n, idx): DiagramNode | null => {
         if (!n || typeof n !== 'object') return null;
@@ -230,7 +252,7 @@ export function normalizeVisualCard(raw: unknown, fallbackTitle = 'Visual Note')
         };
       })
       .filter((n): n is DiagramNode => n !== null);
-    if (nodes.length > 0) return { kind: 'diagram', variant, title, nodes };
+    if (nodes.length > 0) return { kind: 'diagram', variant, title, nodes, ...anchorPatch };
     return toTakeaway();
   }
 
@@ -247,6 +269,7 @@ export function normalizeVisualCard(raw: unknown, fallbackTitle = 'Visual Note')
         columns,
         rows,
         highlight_row: typeof obj.highlight_row === 'number' ? obj.highlight_row : null,
+        ...anchorPatch,
       };
     }
     return toTakeaway();
@@ -284,6 +307,7 @@ export function normalizeVisualCard(raw: unknown, fallbackTitle = 'Visual Note')
         unit: asDisplayString(obj.unit) || undefined,
         vars,
         note: asDisplayString(obj.note) || undefined,
+        ...anchorPatch,
       };
     }
     return toTakeaway();
@@ -300,6 +324,7 @@ export function normalizeVisualCard(raw: unknown, fallbackTitle = 'Visual Note')
         before,
         after,
         note: asDisplayString(obj.note) || undefined,
+        ...anchorPatch,
       };
     }
   }

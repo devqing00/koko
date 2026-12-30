@@ -270,9 +270,10 @@ pub fn start(
                             .map(|s| ((*s).to_string(), solo_threshold)),
                     );
                 }
+                let stop_threshold = (threshold + 0.16).max(0.32);
                 let stop_entries: Vec<(String, f32)> = STOP_PHRASES
                     .iter()
-                    .map(|s| ((*s).to_string(), threshold))
+                    .map(|s| ((*s).to_string(), stop_threshold))
                     .collect();
 
                 let mut spotter = match kws::KeywordSpotter::load_weighted(

@@ -157,6 +157,8 @@ export function HudWindow({
     visible: (previewDeckCount ?? 0) > 0,
   });
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [expandedHeight, setExpandedHeight] = useState<number | null>(null);
   const [bounce, setBounce] = useState(0);
   const [phase, setPhase] = useState<'enter' | 'open' | 'exit'>(isTauri() ? 'enter' : 'open');
 
@@ -167,6 +169,10 @@ export function HudWindow({
   const hudModeRef = useRef<HudMode>(hudMode);
   const askGenRef = useRef(0);
   const readerRef = useRef<HTMLDivElement | null>(null);
+  const expandedColRef = useRef<HTMLDivElement | null>(null);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+  const lastSentHeightRef = useRef<number>(0);
   const userScrolledUpRef = useRef(false);
 
   const liveClientRef = useRef<BinaryLiveClient | null>(null);
@@ -213,6 +219,51 @@ export function HudWindow({
     }
   }, [previewDeckCount]);
 
+  // Close `⋯` micro-drawer on outside pointer click or Escape key
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (drawerRef.current?.contains(target)) return;
+      if ((target as HTMLElement).closest?.('.hud-more-btn')) return;
+      setMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [menuOpen]);
+
+  // Adaptive height for expanded Editorial Sheet (clamped 220..460px)
+  useEffect(() => {
+    if (hudMode !== 'expanded') {
+      lastSentHeightRef.current = 0;
+      return;
+    }
+    const measure = () => {
+      const readerEl = readerRef.current;
+      const headH = 56;
+      const composerH = 54;
+      const raw = headH + composerH + (readerEl ? readerEl.scrollHeight : 140) + 12;
+      const clamped = Math.max(220, Math.min(460, Math.round(raw)));
+      setExpandedHeight(clamped);
+      if (!isPreview && Math.abs(clamped - lastSentHeightRef.current) >= 12) {
+        lastSentHeightRef.current = clamped;
+        void ipcInvoke('set_hud_mode', { mode: 'expanded', height: clamped }).catch(() => {});
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined' || !readerRef.current) return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(readerRef.current);
+    return () => ro.disconnect();
+  }, [hudMode, messages, isInterim, isPreview]);
+
   // Smart auto-scroll for expanded full-response reader (pauses when user scrolls upward)
   useEffect(() => {
     if (hudMode !== 'expanded' || !readerRef.current || userScrolledUpRef.current) return;
@@ -222,6 +273,7 @@ export function HudWindow({
   // Coordinated zero-clip native window + CSS spring morph
   const transitionHudMode = useCallback(
     (next: HudMode, userInitiated = false) => {
+      setMenuOpen(false);
       if (shrinkTimer.current) {
         window.clearTimeout(shrinkTimer.current);
         shrinkTimer.current = null;
@@ -505,13 +557,8 @@ export function HudWindow({
                 updateAudioLevel(0);
                 setMood('silent');
                 setTopic('Standing by');
-                setCaption(detail || 'Paused. Say "Hey koko" or tap the mic.');
-                if (woken.current) {
-                  woken.current = false;
-                  window.setTimeout(() => {
-                    if (!liveActiveRef.current) animateOut();
-                  }, 2200);
-                }
+                setCaption(detail || 'Standing by · tap wave or say "Hey koko".');
+                woken.current = false;
               }
             },
             onTranscript: (role, text, opts) => {
@@ -798,10 +845,27 @@ export function HudWindow({
     void askPrompt(q);
   };
 
+  const moreBtn = (
+    <button
+      type="button"
+      className={`hud-icon-btn hud-more-btn ${menuOpen ? 'is-open' : ''}`}
+      onClick={() => setMenuOpen((o) => !o)}
+      title="More actions"
+      aria-label="More actions"
+      aria-expanded={menuOpen}
+    >
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <circle cx="3.2" cy="8" r="1.35" />
+        <circle cx="8" cy="8" r="1.35" />
+        <circle cx="12.8" cy="8" r="1.35" />
+      </svg>
+    </button>
+  );
+
   const waveBtn = (
     <button
       type="button"
-      className={`hud-icon-btn ${liveActive ? 'is-active' : ''}`}
+      className={`hud-icon-btn hud-wave-pill ${liveActive ? 'is-active' : ''}`}
       onClick={toggleLive}
       title={liveActive ? 'Stop Live voice (Ctrl+Alt+K)' : 'Talk to koko (Ctrl+Alt+K)'}
       aria-label={liveActive ? 'Stop voice' : 'Start voice'}
@@ -819,74 +883,6 @@ export function HudWindow({
     </button>
   );
 
-  const muteBtn = liveActive ? (
-    <button
-      type="button"
-      className={`hud-icon-btn ${muted ? 'is-muted' : ''}`}
-      onClick={toggleMute}
-      title={muted ? 'Unmute microphone' : 'Mute microphone'}
-      aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-      aria-pressed={muted}
-    >
-      {muted ? (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V5a3 3 0 0 0-5.94-.6" />
-          <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23" />
-          <path d="M12 19v3M8 22h8M2 2l20 20" />
-        </svg>
-      ) : (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <rect x="9" y="2" width="6" height="11" rx="3" />
-          <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8" />
-        </svg>
-      )}
-    </button>
-  ) : null;
-
-  const lassoBtn = (
-    <button
-      type="button"
-      className="hud-icon-btn"
-      onClick={handleOpenLasso}
-      title="Circle part of screen (Ctrl+Shift+K)"
-      aria-label="Highlight screen"
-    >
-      <svg width="15" height="15" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M6 2.5H3.5a1 1 0 0 0-1 1V6M12 2.5h2.5a1 1 0 0 1 1 1V6M15.5 12v2.5a1 1 0 0 1-1 1H12M6 15.5H3.5a1 1 0 0 1-1-1V12" />
-        <circle cx="9" cy="9" r="2.2" />
-      </svg>
-    </button>
-  );
-
-  const settingsBtn = (
-    <button
-      type="button"
-      className="hud-icon-btn"
-      onClick={handleOpenSettings}
-      title="Settings"
-      aria-label="Open settings"
-    >
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-        <circle cx="12" cy="12" r="3" />
-        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-      </svg>
-    </button>
-  );
-
-  const closeBtn = (
-    <button
-      type="button"
-      className="hud-icon-btn"
-      onClick={handleDismiss}
-      title="Hide HUD (tray stays active)"
-      aria-label="Hide HUD"
-    >
-      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-        <path d="M4 4l8 8M12 4l-8 8" />
-      </svg>
-    </button>
-  );
-
   const cardsPill = deckMeta.count > 0 ? (
     <button
       type="button"
@@ -898,6 +894,84 @@ export function HudWindow({
     </button>
   ) : null;
 
+  const microDrawer = menuOpen ? (
+    <div ref={drawerRef} className="hud-more-drawer" role="menu" aria-label="Quick actions">
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => {
+          setMenuOpen(false);
+          handleOpenLasso();
+        }}
+      >
+        Circle
+      </button>
+      {hudMode === 'compact' ? (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => transitionHudMode('expanded', true)}
+        >
+          Reader
+        </button>
+      ) : (
+        latestKokoMsg && (
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              handleCopyText('latest', latestKokoMsg.text);
+              setMenuOpen(false);
+            }}
+          >
+            {copiedId === 'latest' ? 'Copied ✓' : 'Copy'}
+          </button>
+        )
+      )}
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => transitionHudMode('collapsed', true)}
+      >
+        Orb
+      </button>
+      {liveActive && (
+        <button
+          type="button"
+          role="menuitem"
+          className={muted ? 'is-warn' : ''}
+          onClick={() => {
+            toggleMute();
+            setMenuOpen(false);
+          }}
+        >
+          {muted ? 'Unmute' : 'Mute'}
+        </button>
+      )}
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => {
+          setMenuOpen(false);
+          handleOpenSettings();
+        }}
+      >
+        Settings
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="is-quiet"
+        onClick={() => {
+          setMenuOpen(false);
+          handleDismiss();
+        }}
+      >
+        Hide
+      </button>
+    </div>
+  ) : null;
+
   return (
     <div
       className="hud-root"
@@ -905,7 +979,9 @@ export function HudWindow({
       data-mode={hudMode}
       onAnimationEnd={() => phase === 'enter' && setPhase('open')}
     >
-      {hudMode !== 'collapsed' && selectionText && (
+      {hudMode !== 'collapsed' && microDrawer}
+
+      {hudMode !== 'collapsed' && !menuOpen && selectionText && (
         <div className="hud-quick-strip">
           <span className="hud-quick-label">0-img</span>
           <button type="button" onClick={() => handleSelectionChip('explain')}>Explain</button>
@@ -923,7 +999,7 @@ export function HudWindow({
         </div>
       )}
 
-      {hudMode === 'compact' && !selectionText && typingMode && !draft.trim() && (
+      {hudMode === 'compact' && !menuOpen && !selectionText && typingMode && !draft.trim() && (
         <div className="hud-prompts-strip" aria-label="Quick actions">
           {QUICK_PROMPTS.map((item) => (
             <button
@@ -943,6 +1019,7 @@ export function HudWindow({
       )}
 
       <div
+        ref={shellRef}
         className={`hud-shell ${liveActive ? 'is-live' : ''}`}
         data-mode={hudMode}
       >
@@ -960,7 +1037,7 @@ export function HudWindow({
                 gazeRef={activeGazeRef}
                 audioLevelRef={audioLevelRef}
                 bounceSignal={bounce}
-                size={38}
+                size={34}
               />
             </div>
             <button
@@ -980,7 +1057,8 @@ export function HudWindow({
           <div className="hud-compact-row">
             <div
               className="hud-avatar-drag"
-              title="Drag koko"
+              title="Drag koko · double-click to collapse"
+              onDoubleClick={() => transitionHudMode('collapsed', true)}
               onPointerDown={(e) => {
                 if (e.button === 0 && !isPreview) startNativeDrag();
               }}
@@ -990,7 +1068,7 @@ export function HudWindow({
                 gazeRef={activeGazeRef}
                 audioLevelRef={audioLevelRef}
                 bounceSignal={bounce}
-                size={44}
+                size={38}
               />
             </div>
 
@@ -1005,7 +1083,7 @@ export function HudWindow({
             >
               <div className="hud-eyebrow">
                 <span className={`hud-dot ${liveActive ? (muted ? 'is-muted' : 'is-live') : busy ? 'is-busy' : ''}`} />
-                <span>KOKO · {eyebrowState}</span>
+                <span>{eyebrowState}</span>
                 {cardsPill}
               </div>
 
@@ -1039,7 +1117,7 @@ export function HudWindow({
               ) : (
                 <>
                   <div className="hud-topic">{topic}</div>
-                  <div className={`hud-caption ${isInterim ? 'is-interim' : ''}`}>{displayCaption}</div>
+                  <div className={`hud-caption is-slim ${isInterim ? 'is-interim' : ''}`}>{displayCaption}</div>
                   {canReadMore && (
                     <button
                       type="button"
@@ -1049,47 +1127,26 @@ export function HudWindow({
                         transitionHudMode('expanded', true);
                       }}
                     >
-                      Read full ▴
+                      More ↗
                     </button>
                   )}
                 </>
               )}
             </div>
 
-            <div className="hud-actions">
-              {muteBtn}
+            <div className="hud-actions is-minimal">
               {waveBtn}
-              {lassoBtn}
-              <button
-                type="button"
-                className="hud-icon-btn"
-                onClick={() => transitionHudMode('expanded', true)}
-                title="Expand full answer panel"
-                aria-label="Expand response panel"
-              >
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M4 10l4-4 4 4" />
-                </svg>
-              </button>
-              <button
-                type="button"
-                className="hud-icon-btn"
-                onClick={() => transitionHudMode('collapsed', true)}
-                title="Collapse to orb"
-                aria-label="Collapse to orb"
-              >
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                  <path d="M3.5 8h9" />
-                </svg>
-              </button>
-              {settingsBtn}
-              {closeBtn}
+              {moreBtn}
             </div>
           </div>
         )}
 
         {hudMode === 'expanded' && (
-          <div className="hud-expanded-col">
+          <div
+            ref={expandedColRef}
+            className="hud-expanded-col"
+            style={expandedHeight ? { height: `${expandedHeight}px` } : undefined}
+          >
             <header
               className="hud-exp-head"
               onPointerDown={(e) => {
@@ -1103,36 +1160,17 @@ export function HudWindow({
                   gazeRef={activeGazeRef}
                   audioLevelRef={audioLevelRef}
                   bounceSignal={bounce}
-                  size={34}
+                  size={30}
                 />
                 <div className="hud-exp-titles">
                   <div className="hud-eyebrow">
                     <span className={`hud-dot ${liveActive ? (muted ? 'is-muted' : 'is-live') : busy ? 'is-busy' : ''}`} />
-                    <span>KOKO · {eyebrowState}</span>
+                    <span>{topic}</span>
                     {cardsPill}
                   </div>
-                  <div className="hud-topic">{topic}</div>
                 </div>
               </div>
-              <div className="hud-actions">
-                {latestKokoMsg && (
-                  <button
-                    type="button"
-                    className="hud-icon-btn"
-                    title="Copy latest answer"
-                    aria-label="Copy latest answer"
-                    onClick={() => handleCopyText('latest', latestKokoMsg.text)}
-                  >
-                    {copiedId === 'latest' ? (
-                      <span className="hud-copied-tick">✓</span>
-                    ) : (
-                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-                        <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
-                        <path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" />
-                      </svg>
-                    )}
-                  </button>
-                )}
+              <div className="hud-actions is-minimal">
                 <button
                   type="button"
                   className="hud-icon-btn"
@@ -1144,19 +1182,7 @@ export function HudWindow({
                     <path d="M4 6l4 4 4-4" />
                   </svg>
                 </button>
-                <button
-                  type="button"
-                  className="hud-icon-btn"
-                  onClick={() => transitionHudMode('collapsed', true)}
-                  title="Collapse to orb"
-                  aria-label="Collapse to orb"
-                >
-                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                    <path d="M3.5 8h9" />
-                  </svg>
-                </button>
-                {settingsBtn}
-                {closeBtn}
+                {moreBtn}
               </div>
             </header>
 
@@ -1196,9 +1222,7 @@ export function HudWindow({
                   </article>
                 ))
               )}
-              {isInterim && (
-                <div className="hud-turn-interim">{caption}</div>
-              )}
+              {isInterim && <div className="hud-turn-interim">{caption}</div>}
             </div>
 
             <form
@@ -1217,14 +1241,13 @@ export function HudWindow({
                 placeholder={liveActive ? 'Interrupt or type a follow-up…' : 'Ask a follow-up or cut in anytime…'}
                 aria-label="Follow-up prompt"
               />
-              {draft.trim() && (
-                <button type="submit" className="hud-send-btn" title="Send">
+              {draft.trim() ? (
+                <button type="submit" className="hud-send-btn" title="Send" aria-label="Send message">
                   ↑
                 </button>
+              ) : (
+                waveBtn
               )}
-              {muteBtn}
-              {waveBtn}
-              {lassoBtn}
             </form>
           </div>
         )}

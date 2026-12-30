@@ -52,6 +52,34 @@ describe('normalizeVisualCard', () => {
 
     const inferredDiff = normalizeVisualCard({ title: 'Speed up', before: 'await a()', after: 'Promise.all([a()])' });
     expect(inferredDiff.kind).toBe('code_diff');
+
+    const graphCard = normalizeVisualCard({
+      kind: 'diagram',
+      variant: 'graph',
+      title: 'Pipeline',
+      anchor_x: 340,
+      anchor_y: 260,
+      nodes: [
+        { id: '1', label: 'Capture', detail: 'JPEG frame' },
+        { id: '2', label: 'UIA Tree', detail: 'Native controls', highlight: true },
+      ],
+    });
+    expect(graphCard.kind).toBe('diagram');
+    if (graphCard.kind === 'diagram') {
+      expect(graphCard.variant).toBe('graph');
+      expect(graphCard.anchor_x).toBe(340);
+      expect(graphCard.anchor_y).toBe(260);
+    }
+
+    const anchoredTakeaway = normalizeVisualCard({
+      kind: 'takeaway',
+      title: 'Auto-renew',
+      body: 'Check 30d window',
+      anchor_x: 1500,
+      anchor_y: -20,
+    });
+    expect(anchoredTakeaway.anchor_x).toBe(1000);
+    expect(anchoredTakeaway.anchor_y).toBe(0);
   });
 });
 
